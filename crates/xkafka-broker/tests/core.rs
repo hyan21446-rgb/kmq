@@ -1424,6 +1424,55 @@ async fn static_membership_reclaims_the_slot_on_restart() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// An abandoned transaction times out: the coordinator aborts it (fencing the
+/// producer), the abort marker releases the last stable offset, and
+/// read_committed consumers see the records written after the hang.
+#[tokio::test]
+async fn abandoned_transaction_times_out_and_unblocks_read_committed() {
+    let root = std::env::temp_dir().join(std::format!("xk-txn-timeout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let broker = Broker::start(BrokerConfig::new(1, &root)).await.expect("broker");
+    let addr = std::format!("127.0.0.1:{}", broker.port());
+    let mut client = Client::connect(&addr).await.unwrap();
+    client.create_topic("orders", 1, 1).await.unwrap();
+
+    let (producer, epoch) = client.init_producer_with_timeout(Some("hung"), 1_000).await.unwrap();
+    client
+        .produce_txn("hung", producer, epoch, 0, "orders", 0, &[b"never-committed"])
+        .await
+        .unwrap();
+    // An open transaction pins the LSO: a later plain write is durable but
+    // invisible to read_committed consumers until the hang resolves.
+    client.produce("orders", 0, &[b"after-the-hang"], -1).await.unwrap();
+    let blocked = client.fetch("orders", 0, 0, READ_COMMITTED).await.unwrap();
+    assert!(!record_values(&blocked).iter().any(|v| v.as_slice() == b"after-the-hang"),
+        "the open transaction still blocks read_committed");
+
+    // The recovery tick (500ms cadence) aborts the transaction after its 1s
+    // timeout; poll until the blocker clears.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let values = loop {
+        let fetched = client.fetch("orders", 0, 0, READ_COMMITTED).await.unwrap();
+        let values = record_values(&fetched);
+        if values.iter().any(|v| v.as_slice() == b"after-the-hang") {
+            break values;
+        }
+        assert!(std::time::Instant::now() < deadline, "the hang never resolved: {values:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(!values.iter().any(|v| v.as_slice() == b"never-committed"),
+        "the aborted transaction's records stay invisible");
+
+    // The abandoned producer is fenced: its epoch no longer matches.
+    let fenced = client
+        .produce_txn("hung", producer, epoch, 0, "orders", 0, &[b"zombie"])
+        .await;
+    assert!(fenced.is_err(), "the timed-out producer must not write again");
+    broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn restarted_broker_rejoins_the_isr() {
     let (root, mut brokers) = start_quorum_with("isr-rejoin", |config| {

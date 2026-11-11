@@ -114,16 +114,28 @@ impl TxnIndex {
                 None => self.open.entry(event.key).or_default().push(event.base),
                 Some(commit) => {
                     self.hidden.insert(event.base);
-                    if let Some(bases) = self.open.remove(&event.key) {
-                        if !commit {
-                            self.aborted.push((
-                                event.base,
-                                AbortedTransaction {
-                                    producer_id: event.key.0,
-                                    first_offset: bases[0],
-                                },
-                            ));
-                            self.hidden.extend(bases);
+                    // A marker closes every open txn of this producer whose
+                    // epoch it has reached. Exact epochs stay the common case;
+                    // a timeout abort writes its marker at the bumped epoch
+                    // used to fence the writer, which must still close the
+                    // transaction the producer opened at the older epoch.
+                    let stale: Vec<(i64, i16)> = self
+                        .open
+                        .range((event.key.0, i16::MIN)..=(event.key.0, event.key.1))
+                        .map(|(key, _)| *key)
+                        .collect();
+                    for key in stale {
+                        if let Some(bases) = self.open.remove(&key) {
+                            if !commit {
+                                self.aborted.push((
+                                    event.base,
+                                    AbortedTransaction {
+                                        producer_id: key.0,
+                                        first_offset: bases[0],
+                                    },
+                                ));
+                                self.hidden.extend(bases);
+                            }
                         }
                     }
                 }

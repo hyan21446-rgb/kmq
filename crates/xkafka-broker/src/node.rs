@@ -633,7 +633,20 @@ impl Node {
     /// Re-drive transactions whose commit/abort decision is already durable.
     /// Local markers are appended here; remote targets are handed back to the
     /// runtime, which owns network I/O. Called on startup and on every tick.
+    /// Abandoned transactions whose timeout elapsed are first driven to an
+    /// abort decision (durable before any marker), so a hung producer can no
+    /// longer pin the last stable offset forever.
     pub(crate) fn pending_end_jobs(&mut self) -> Vec<MarkerJob> {
+        if self.is_halted() {
+            return Vec::new();
+        }
+        let expired = self.txns.expire(now_ms());
+        if expired > 0 {
+            eprintln!("xkafka-broker txn timeout aborted count={expired}");
+            // Persist the abort decisions before markers, same ordering as a
+            // client-driven EndTxn: a crash resumes the same outcome.
+            self.store_txns();
+        }
         if self.is_halted() {
             return Vec::new();
         }
@@ -1372,7 +1385,8 @@ impl Node {
                 producer_epoch: -1,
             });
         }
-        let (error, producer_id, epoch) = self.txns.init(req.transactional_id.as_deref());
+        let (error, producer_id, epoch) =
+            self.txns.init(req.transactional_id.as_deref(), req.transaction_timeout_ms);
         self.store_txns();
         encode_init_producer_id_response(&InitProducerIdResponse {
             throttle_ms: 0,
@@ -1403,11 +1417,13 @@ impl Node {
                     .collect(),
             });
         }
+        let now = now_ms();
         let added = self.txns.add_partitions(
             &req.transactional_id,
             req.producer_id,
             req.producer_epoch,
             &req.topics.iter().map(|topic| (topic.name.clone(), topic.partitions.clone())).collect::<Vec<_>>(),
+            now,
         );
         self.store_txns();
         let mut topics: BTreeMap<String, Vec<TxnPartitionResult>> = BTreeMap::new();
@@ -1430,7 +1446,7 @@ impl Node {
         let error = if !self.owns(transactional_id) {
             NOT_COORDINATOR
         } else {
-            self.txns.add_offsets(transactional_id, producer_id, epoch, group)
+            self.txns.add_offsets(transactional_id, producer_id, epoch, group, now_ms())
         };
         if error == NONE {
             self.store_txns();
@@ -1521,7 +1537,13 @@ impl Node {
                 partitions,
             });
         }
-        let error = self.txns.stage_offsets(&req.transactional_id, req.producer_id, req.producer_epoch, staged);
+        let error = self.txns.stage_offsets(
+            &req.transactional_id,
+            req.producer_id,
+            req.producer_epoch,
+            staged,
+            now_ms(),
+        );
         if error != NONE {
             for topic in &mut topics {
                 for partition in &mut topic.partitions {
@@ -1584,7 +1606,14 @@ impl Node {
         if let Some(txn) = transactional_id {
             if self.owns(txn) {
                 for batch in &batches {
-                    let error = self.txns.prepare_produce(txn, batch.producer_id, batch.producer_epoch, topic, partition);
+                    let error = self.txns.prepare_produce(
+                        txn,
+                        batch.producer_id,
+                        batch.producer_epoch,
+                        topic,
+                        partition,
+                        now_ms(),
+                    );
                     if error != NONE {
                         return fail(error);
                     }
@@ -3197,7 +3226,7 @@ fn replay_offsets(
         // fencing against an old producer depends on the id being unique.
         let high = recovered.iter().map(|txn| txn.producer_id).max().unwrap_or(0);
         txns.ensure_next_producer_id(high.saturating_add(1));
-        txns.restore(recovered);
+        txns.restore(recovered, now_ms());
     }
 }
 
@@ -3427,7 +3456,7 @@ fn load_txns(dir: &Path, node_id: i32) -> Result<TxnCoordinator, BrokerError> {
         return Err(BrokerError("corrupt txn.state".into()));
     }
     let mut txns = TxnCoordinator::new(next.max(load_producer_id(dir)).max(namespace));
-    txns.restore(saved);
+    txns.restore(saved, now_ms());
     Ok(txns)
 }
 

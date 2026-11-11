@@ -639,9 +639,19 @@ impl Client {
     }
 
     pub async fn init_producer(&mut self, transactional_id: Option<&str>) -> Result<(i64, i16)> {
+        self.init_producer_with_timeout(transactional_id, 10_000).await
+    }
+
+    /// InitProducerId with an explicit transaction timeout: the coordinator
+    /// aborts an abandoned transaction after this long.
+    pub async fn init_producer_with_timeout(
+        &mut self,
+        transactional_id: Option<&str>,
+        timeout_ms: i32,
+    ) -> Result<(i64, i16)> {
         let body = encode_init_producer_id_request(&InitProducerIdRequest {
             transactional_id: transactional_id.map(str::to_string),
-            transaction_timeout_ms: 10_000,
+            transaction_timeout_ms: timeout_ms,
         });
         let raw = self.call(INIT_PRODUCER_ID, V_INIT_PRODUCER_ID, &body).await?;
         let resp = decode_init_producer_id_response(&raw).map_err(|e| err(e.to_string()))?;

@@ -681,6 +681,13 @@ struct Transaction {
     state: TxnState,
     partitions: BTreeSet<(String, i32)>,
     pending_offsets: Vec<PendingOffset>,
+    /// When the txn first entered Ongoing. Drives `expire`; `None` while not
+    /// ongoing so restarts do not inherit a stale clock.
+    started_ms: Option<u64>,
+    /// InitProducerId's transaction_timeout_ms, clamped to at least 1s — a
+    /// hung transaction otherwise pins the partition's last stable offset and
+    /// starves read_committed consumers forever.
+    timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -771,7 +778,7 @@ impl TxnCoordinator {
     }
 
     /// Install records written by a previous process. `next_producer_id` never moves backward.
-    pub fn restore(&mut self, saved: Vec<SavedTransaction>) {
+    pub fn restore(&mut self, saved: Vec<SavedTransaction>, restore_now_ms: u64) {
         for txn in saved {
             self.next_producer_id = self.next_producer_id.max(txn.producer_id.saturating_add(1));
             self.by_id.insert(
@@ -790,12 +797,17 @@ impl TxnCoordinator {
                     },
                     partitions: txn.partitions.into_iter().collect(),
                     pending_offsets: txn.pending_offsets,
+                    // A restored Ongoing txn has no trustworthy start clock;
+                    // restart the window from the restore instant.
+                    started_ms: if txn.phase == TxnPhase::Ongoing { Some(restore_now_ms) } else { None },
+                    timeout_ms: 60_000,
                 },
             );
         }
     }
 
-    pub fn init(&mut self, transactional_id: Option<&str>) -> (i16, i64, i16) {
+    pub fn init(&mut self, transactional_id: Option<&str>, transaction_timeout_ms: i32) -> (i16, i64, i16) {
+        let timeout = transaction_timeout_ms.max(1_000) as u64;
         let Some(transactional_id) = transactional_id else {
             let id = self.allocate();
             return (NONE, id, 0);
@@ -810,6 +822,8 @@ impl TxnCoordinator {
             txn.state = TxnState::Empty;
             txn.partitions.clear();
             txn.pending_offsets.clear();
+            txn.started_ms = None;
+            txn.timeout_ms = timeout;
             return (NONE, txn.producer_id, txn.epoch);
         }
         let id = self.allocate();
@@ -821,9 +835,35 @@ impl TxnCoordinator {
                 state: TxnState::Empty,
                 partitions: BTreeSet::new(),
                 pending_offsets: Vec::new(),
+                started_ms: None,
+                timeout_ms: timeout,
             },
         );
         (NONE, id, 0)
+    }
+
+    /// Abort every Ongoing transaction whose timeout elapsed and fence its
+    /// producer by bumping the epoch. Returns how many moved to Prepared(false);
+    /// the broker persists the decisions and the existing recovery loop drives
+    /// the abort markers from `pending()`.
+    pub fn expire(&mut self, now_ms: u64) -> usize {
+        let mut expired = 0;
+        for txn in self.by_id.values_mut() {
+            if txn.state != TxnState::Ongoing {
+                continue;
+            }
+            let Some(started) = txn.started_ms else { continue };
+            if now_ms.saturating_sub(started) < txn.timeout_ms {
+                continue;
+            }
+            // Bump the epoch so the abandoned producer cannot add partitions or
+            // stage offsets after the abort decision; its epoch now mismatches.
+            txn.epoch = txn.epoch.saturating_add(1);
+            txn.state = TxnState::Prepared(false);
+            txn.started_ms = None;
+            expired += 1;
+        }
+        expired
     }
 
     pub fn add_partitions(
@@ -832,11 +872,12 @@ impl TxnCoordinator {
         producer_id: i64,
         epoch: i16,
         topics: &[(String, Vec<i32>)],
+        now_ms: u64,
     ) -> Vec<(String, i32, i16)> {
         let mut out = Vec::new();
         for (topic, partitions) in topics {
             for partition in partitions {
-                let error = self.prepare_produce(transactional_id, producer_id, epoch, topic, *partition);
+                let error = self.prepare_produce(transactional_id, producer_id, epoch, topic, *partition, now_ms);
                 out.push((topic.clone(), *partition, error));
             }
         }
@@ -850,6 +891,7 @@ impl TxnCoordinator {
         epoch: i16,
         topic: &str,
         partition: i32,
+        now_ms: u64,
     ) -> i16 {
         let Some(txn) = self.by_id.get_mut(transactional_id) else {
             return UNKNOWN_PRODUCER_ID;
@@ -857,7 +899,7 @@ impl TxnCoordinator {
         if let Some(error) = txn.check(producer_id, epoch) {
             return error;
         }
-        if let Err(error) = txn.begin() {
+        if let Err(error) = txn.begin(now_ms) {
             return error;
         }
         txn.partitions.insert((topic.to_string(), partition));
@@ -870,6 +912,7 @@ impl TxnCoordinator {
         producer_id: i64,
         epoch: i16,
         _group_id: &str,
+        now_ms: u64,
     ) -> i16 {
         let Some(txn) = self.by_id.get_mut(transactional_id) else {
             return UNKNOWN_PRODUCER_ID;
@@ -877,7 +920,7 @@ impl TxnCoordinator {
         if let Some(error) = txn.check(producer_id, epoch) {
             return error;
         }
-        if let Err(error) = txn.begin() {
+        if let Err(error) = txn.begin(now_ms) {
             return error;
         }
         NONE
@@ -889,6 +932,7 @@ impl TxnCoordinator {
         producer_id: i64,
         epoch: i16,
         offsets: Vec<PendingOffset>,
+        now_ms: u64,
     ) -> i16 {
         let Some(txn) = self.by_id.get_mut(transactional_id) else {
             return UNKNOWN_PRODUCER_ID;
@@ -896,7 +940,7 @@ impl TxnCoordinator {
         if let Some(error) = txn.check(producer_id, epoch) {
             return error;
         }
-        if let Err(error) = txn.begin() {
+        if let Err(error) = txn.begin(now_ms) {
             return error;
         }
         txn.pending_offsets.extend(offsets);
@@ -1000,9 +1044,12 @@ impl TxnCoordinator {
 impl Transaction {
     /// Start or continue a transaction. A decided transaction owns its data until
     /// the broker finishes replaying markers, so further writes must be rejected.
-    fn begin(&mut self) -> std::result::Result<(), i16> {
+    fn begin(&mut self, now_ms: u64) -> std::result::Result<(), i16> {
         if let TxnState::Prepared(_) = self.state {
             return Err(INVALID_TXN_STATE);
+        }
+        if self.started_ms.is_none() {
+            self.started_ms = Some(now_ms);
         }
         self.state = TxnState::Ongoing;
         Ok(())
@@ -1022,6 +1069,42 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transaction_times_out_and_aborts_with_epoch_bump() {
+        let mut txns = TxnCoordinator::new(1);
+        let (error, producer_id, epoch) = txns.init(Some("t"), 1_000);
+        assert_eq!(error, NONE);
+        // Open the transaction at t=0 with one partition enrolled.
+        assert_eq!(txns.prepare_produce("t", producer_id, epoch, "orders", 0, 0), NONE);
+
+        // Inside the window: nothing expires.
+        assert_eq!(txns.expire(999), 0);
+
+        // At/after the timeout the decision is abort, the epoch is bumped to
+        // fence the abandoned producer, and the recovery path can see the plan.
+        assert_eq!(txns.expire(1_000), 1);
+        let pending = txns.pending();
+        assert_eq!(pending.len(), 1, "the timed-out txn is driven to completion");
+        assert!(!pending[0].commit, "the decision is abort");
+        assert_eq!(pending[0].producer_id, producer_id);
+
+        // The abandoned producer is fenced by the epoch bump: further writes
+        // and even its own EndTxn retry are rejected with the epoch error.
+        let fenced = txns.prepare_produce("t", producer_id, epoch, "orders", 1, 2_000);
+        assert_eq!(fenced, INVALID_PRODUCER_EPOCH);
+        assert_eq!(txns.end("t", producer_id, epoch, false).unwrap_err(), INVALID_PRODUCER_EPOCH);
+    }
+
+    #[test]
+    fn completed_and_empty_transactions_never_expire() {
+        let mut txns = TxnCoordinator::new(1);
+        let (_, producer_id, epoch) = txns.init(Some("done"), 1_000);
+        txns.prepare_produce("done", producer_id, epoch, "orders", 0, 0);
+        txns.end("done", producer_id, epoch, true).unwrap();
+        let (_, _, _) = txns.init(Some("idle"), 60_000);
+        assert_eq!(txns.expire(u64::MAX / 2), 0, "only Ongoing txns are expiry candidates");
+    }
 
     #[test]
     fn static_member_takeover_fences_the_old_incarnation() {
@@ -1095,9 +1178,9 @@ mod tests {
     #[test]
     fn transactional_epoch_and_staged_offsets() {
         let mut txns = TxnCoordinator::new(1);
-        let (_, id, epoch) = txns.init(Some("t"));
+        let (_, id, epoch) = txns.init(Some("t"), 60_000);
         assert_eq!((id, epoch), (1, 0));
-        assert_eq!(txns.prepare_produce("t", id, epoch, "orders", 0), NONE);
+        assert_eq!(txns.prepare_produce("t", id, epoch, "orders", 0, 0), NONE);
         assert_eq!(
             txns.stage_offsets(
                 "t",
@@ -1111,7 +1194,7 @@ mod tests {
                     epoch: 0,
                     metadata: String::new(),
                 }]
-            ),
+            , 0),
             NONE
         );
         let plan = txns.end("t", id, epoch, false).unwrap();
@@ -1122,7 +1205,7 @@ mod tests {
         assert!(txns.complete("t", id, epoch, false).is_ok(), "finishing twice must stay success");
         assert!(txns.end("t", id, epoch, false).is_ok(), "same outcome repeats idempotently");
         assert_eq!(txns.end("t", id, epoch, true).unwrap_err(), INVALID_TXN_STATE);
-        let (_, id2, epoch2) = txns.init(Some("t"));
+        let (_, id2, epoch2) = txns.init(Some("t"), 60_000);
         assert_eq!(id2, id);
         assert_eq!(epoch2, 1);
         assert_eq!(txns.end("t", id2, epoch2, true).unwrap_err(), INVALID_TXN_STATE);
@@ -1132,23 +1215,23 @@ mod tests {
     #[test]
     fn prepared_decision_is_monotonic_and_survives_restore() {
         let mut txns = TxnCoordinator::new(1);
-        let (_, id, epoch) = txns.init(Some("t"));
-        assert_eq!(txns.prepare_produce("t", id, epoch, "orders", 0), NONE);
+        let (_, id, epoch) = txns.init(Some("t"), 60_000);
+        assert_eq!(txns.prepare_produce("t", id, epoch, "orders", 0, 0), NONE);
         let plan = txns.end("t", id, epoch, true).unwrap();
         assert_eq!(plan.transactional_id, "t");
         assert_eq!(txns.end("t", id, epoch, false).unwrap_err(), INVALID_TXN_STATE);
         assert_eq!(
-            txns.prepare_produce("t", id, epoch, "orders", 1),
+            txns.prepare_produce("t", id, epoch, "orders", 1, 0),
             INVALID_TXN_STATE,
             "a decided transaction must not accept more writes"
         );
         assert_eq!(txns.pending().len(), 1);
         // A decided transaction owns its epoch until recovery finishes it.
-        let (error, same_id, same_epoch) = txns.init(Some("t"));
+        let (error, same_id, same_epoch) = txns.init(Some("t"), 60_000);
         assert_eq!((error, same_id, same_epoch), (CONCURRENT_TRANSACTIONS, id, epoch));
 
         let mut restored = TxnCoordinator::new(1);
-        restored.restore(txns.snapshot());
+        restored.restore(txns.snapshot(), 0);
         let pending = restored.pending();
         assert_eq!(pending.len(), 1);
         assert!(pending[0].commit);
@@ -1157,7 +1240,7 @@ mod tests {
         assert!(restored.pending().is_empty());
 
         let mut again = TxnCoordinator::new(1);
-        again.restore(restored.snapshot());
+        again.restore(restored.snapshot(), 0);
         assert!(again.pending().is_empty());
         assert!(again.end("t", id, epoch, true).is_ok(), "same outcome repeats idempotently");
         assert_eq!(again.end("t", id, epoch, false).unwrap_err(), INVALID_TXN_STATE);
@@ -1166,8 +1249,8 @@ mod tests {
     #[test]
     fn restored_ongoing_txn_can_abort_and_init_bumps_epoch() {
         let mut txns = TxnCoordinator::new(1);
-        let (_, id, epoch) = txns.init(Some("t"));
-        assert_eq!(txns.prepare_produce("t", id, epoch, "orders", 0), NONE);
+        let (_, id, epoch) = txns.init(Some("t"), 60_000);
+        assert_eq!(txns.prepare_produce("t", id, epoch, "orders", 0, 0), NONE);
         assert_eq!(
             txns.stage_offsets(
                 "t",
@@ -1181,21 +1264,21 @@ mod tests {
                     epoch: -1,
                     metadata: String::new(),
                 }]
-            ),
+            , 0),
             NONE
         );
         let saved = txns.snapshot();
         let next = txns.next_producer_id();
         let mut restored = TxnCoordinator::new(next);
-        restored.restore(saved);
+        restored.restore(saved, 0);
         let plan = restored.end("t", id, epoch, false).unwrap();
         assert_eq!(plan.partitions, vec![("orders".into(), 0)]);
         assert!(plan.offsets.is_empty());
         assert!(restored.complete("t", id, epoch, false).is_ok());
-        let (_, again, epoch2) = restored.init(Some("t"));
+        let (_, again, epoch2) = restored.init(Some("t"), 60_000);
         assert_eq!(again, id);
         assert_eq!(epoch2, epoch + 1);
-        let (_, other, _) = restored.init(Some("other"));
+        let (_, other, _) = restored.init(Some("other"), 60_000);
         assert!(other > id);
     }
 }

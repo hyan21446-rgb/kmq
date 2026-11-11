@@ -1255,6 +1255,27 @@ mod tests {
     }
 
     #[test]
+    fn higher_epoch_marker_closes_the_older_epoch_transaction() {
+        // A timed-out transaction is aborted by a marker written at the bumped
+        // epoch; the marker must still close (and hide) the transaction the
+        // producer opened at its previous epoch.
+        let dir = std::env::temp_dir().join(format!("xkafka-txn-epoch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 80).unwrap();
+        let mut data = decode_batches(&batch(b"hung")).unwrap().remove(0);
+        data.producer_id = 9;
+        data.producer_epoch = 0;
+        data.attributes = 0x10;
+        log.append(&encode_batch(&data).unwrap(), 0).unwrap();
+        log.append(&encode_batch(&RecordBatch::control_marker(9, 1, false)).unwrap(), 0).unwrap();
+        log.set_high_watermark(2).unwrap();
+        let read = log.read_committed(0, 1024).unwrap();
+        assert!(read.read.records.is_empty(), "the aborted records stay hidden");
+        assert_eq!(read.last_stable_offset, 2, "LSO moves past the closed transaction");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn transaction_index_respects_hw_repeated_epoch_reopen_and_truncate() {
         let dir = std::env::temp_dir().join(format!("xkafka-txn-index-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
