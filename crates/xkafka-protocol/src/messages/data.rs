@@ -21,6 +21,120 @@ pub struct ApiVersionsResponse {
     pub throttle_ms: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaslHandshakeRequest {
+    pub mechanism: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaslHandshakeResponse {
+    pub error_code: i16,
+    pub mechanisms: Vec<String>,
+}
+
+/// SASL/PLAIN handshake (api 17, v1 — not flexible).
+pub fn encode_sasl_handshake_request(version: i16, req: &SaslHandshakeRequest) -> Result<Vec<u8>> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_string(&mut out, &req.mechanism);
+    Ok(out)
+}
+
+pub fn decode_sasl_handshake_request(version: i16, buf: &[u8]) -> Result<SaslHandshakeRequest> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let mechanism = dec.read_string()?;
+    finish(&dec)?;
+    Ok(SaslHandshakeRequest { mechanism })
+}
+
+pub fn encode_sasl_handshake_response(version: i16, resp: &SaslHandshakeResponse) -> Result<Vec<u8>> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_i16(&mut out, resp.error_code);
+    write_array_len(&mut out, resp.mechanisms.len());
+    for mechanism in &resp.mechanisms {
+        write_string(&mut out, mechanism);
+    }
+    Ok(out)
+}
+
+pub fn decode_sasl_handshake_response(version: i16, buf: &[u8]) -> Result<SaslHandshakeResponse> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let error_code = dec.read_i16()?;
+    let len = dec.read_array_len()?;
+    let mut mechanisms = Vec::with_capacity(len);
+    for _ in 0..len {
+        mechanisms.push(dec.read_string()?);
+    }
+    finish(&dec)?;
+    Ok(SaslHandshakeResponse { error_code, mechanisms })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaslAuthenticateRequest {
+    pub auth_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaslAuthenticateResponse {
+    pub error_code: i16,
+    pub error_message: Option<String>,
+    pub session_lifetime_ms: i64,
+}
+
+/// SASL token exchange (api 36, v1 — not flexible; v0 lacks error_message).
+pub fn encode_sasl_authenticate_request(version: i16, req: &SaslAuthenticateRequest) -> Result<Vec<u8>> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    codec::write_bytes(&mut out, &req.auth_bytes);
+    Ok(out)
+}
+
+pub fn decode_sasl_authenticate_request(version: i16, buf: &[u8]) -> Result<SaslAuthenticateRequest> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let auth_bytes = dec.read_bytes()?;
+    finish(&dec)?;
+    Ok(SaslAuthenticateRequest { auth_bytes })
+}
+
+pub fn encode_sasl_authenticate_response(version: i16, resp: &SaslAuthenticateResponse) -> Result<Vec<u8>> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_i16(&mut out, resp.error_code);
+    write_nullable_string(&mut out, resp.error_message.as_deref());
+    write_i64(&mut out, resp.session_lifetime_ms);
+    Ok(out)
+}
+
+pub fn decode_sasl_authenticate_response(version: i16, buf: &[u8]) -> Result<SaslAuthenticateResponse> {
+    if version != 1 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let error_code = dec.read_i16()?;
+    let error_message = dec.read_nullable_string()?;
+    let session_lifetime_ms = dec.read_i64()?;
+    finish(&dec)?;
+    Ok(SaslAuthenticateResponse { error_code, error_message, session_lifetime_ms })
+}
+
 pub fn encode_api_versions_request(version: i16, req: &ApiVersionsRequest) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     if version >= 3 {

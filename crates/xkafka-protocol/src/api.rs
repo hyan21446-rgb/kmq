@@ -12,6 +12,8 @@ pub const SYNC_GROUP: i16 = 14;
 pub const DESCRIBE_GROUPS: i16 = 15;
 pub const LIST_GROUPS: i16 = 16;
 pub const API_VERSIONS: i16 = 18;
+pub const SASL_HANDSHAKE: i16 = 17;
+pub const SASL_AUTHENTICATE: i16 = 36;
 pub const CREATE_TOPICS: i16 = 19;
 pub const DELETE_TOPICS: i16 = 20;
 pub const CREATE_PARTITIONS: i16 = 37;
@@ -44,6 +46,8 @@ pub const V_SYNC_GROUP: i16 = 4;
 pub const V_DESCRIBE_GROUPS: i16 = 0;
 pub const V_LIST_GROUPS: i16 = 0;
 pub const V_API_VERSIONS: i16 = 3;
+pub const V_SASL_HANDSHAKE: i16 = 1;
+pub const V_SASL_AUTHENTICATE: i16 = 1;
 pub const V_CREATE_TOPICS: i16 = 5;
 pub const V_DELETE_TOPICS: i16 = 0;
 pub const V_CREATE_PARTITIONS: i16 = 0;
@@ -61,6 +65,8 @@ pub const V_RAFT: i16 = 0;
 pub const V_ISR_REPORT: i16 = 0;
 
 pub const NONE: i16 = 0;
+pub const UNKNOWN_SASL_MECHANISM: i16 = 33;
+pub const SASL_AUTHENTICATION_FAILED: i16 = 58;
 pub const OFFSET_OUT_OF_RANGE: i16 = 1;
 pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 pub const NOT_LEADER_OR_FOLLOWER: i16 = 6;
@@ -113,6 +119,8 @@ pub fn supported_apis() -> Vec<(i16, i16, i16)> {
         (DESCRIBE_GROUPS, V_DESCRIBE_GROUPS, V_DESCRIBE_GROUPS),
         (LIST_GROUPS, V_LIST_GROUPS, V_LIST_GROUPS),
         (API_VERSIONS, 0, V_API_VERSIONS),
+        (SASL_HANDSHAKE, V_SASL_HANDSHAKE, V_SASL_HANDSHAKE),
+        (SASL_AUTHENTICATE, V_SASL_AUTHENTICATE, V_SASL_AUTHENTICATE),
         (CREATE_TOPICS, V_CREATE_TOPICS, V_CREATE_TOPICS),
         (DELETE_TOPICS, V_DELETE_TOPICS, V_DELETE_TOPICS),
         (CREATE_PARTITIONS, V_CREATE_PARTITIONS, V_CREATE_PARTITIONS),

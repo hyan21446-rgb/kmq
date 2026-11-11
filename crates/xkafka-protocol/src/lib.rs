@@ -41,6 +41,33 @@ mod tests {
     }
 
     #[test]
+    fn sasl_handshake_roundtrip() {
+        let req = SaslHandshakeRequest { mechanism: "PLAIN".into() };
+        let body = roundtrip_frame(SASL_HANDSHAKE, 1, &encode_sasl_handshake_request(1, &req).unwrap());
+        assert_eq!(decode_sasl_handshake_request(1, &body).unwrap(), req);
+        let resp = SaslHandshakeResponse { error_code: NONE, mechanisms: vec!["PLAIN".into()] };
+        let encoded = encode_sasl_handshake_response(1, &resp).unwrap();
+        assert_eq!(decode_sasl_handshake_response(1, &encoded).unwrap(), resp);
+        // The API is advertised so real clients can negotiate to it.
+        assert!(broker_api_versions().api_keys.iter().any(|(key, _, _)| *key == SASL_HANDSHAKE));
+    }
+
+    #[test]
+    fn sasl_authenticate_roundtrip() {
+        let req = SaslAuthenticateRequest { auth_bytes: b"\0alice\0secret\0".to_vec() };
+        let body = roundtrip_frame(SASL_AUTHENTICATE, 1, &encode_sasl_authenticate_request(1, &req).unwrap());
+        assert_eq!(decode_sasl_authenticate_request(1, &body).unwrap(), req);
+        let resp = SaslAuthenticateResponse {
+            error_code: SASL_AUTHENTICATION_FAILED,
+            error_message: Some("bad credentials".into()),
+            session_lifetime_ms: 0,
+        };
+        let encoded = encode_sasl_authenticate_response(1, &resp).unwrap();
+        assert_eq!(decode_sasl_authenticate_response(1, &encoded).unwrap(), resp);
+        assert!(broker_api_versions().api_keys.iter().any(|(key, _, _)| *key == SASL_AUTHENTICATE));
+    }
+
+    #[test]
     fn api_versions_v0_and_v3() {
         let req = ApiVersionsRequest {
             client_software_name: "xkafka".into(),
