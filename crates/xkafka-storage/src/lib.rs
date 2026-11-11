@@ -1100,7 +1100,7 @@ mod tests {
         drop(log);
         let log = Log::open(&dir, 80).unwrap();
         assert_eq!(log.expected_sequence(5, 0), Some(1), "next sequence survives the reopen");
-        assert_eq!(log.expected_sequence(5, 1), None, "a higher epoch must fence the old one");
+        assert_eq!(log.expected_sequence(5, 1), Some(0), "a newer epoch starts a fresh generation");
         assert_eq!(log.expected_sequence(6, 0), Some(0), "an unseen producer starts at zero");
         let _ = fs::remove_dir_all(&dir);
     }
