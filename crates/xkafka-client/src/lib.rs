@@ -78,10 +78,14 @@ fn err(message: impl Into<String>) -> ClientError {
     ClientError(message.into())
 }
 
+/// Any byte stream a Client can ride on — plain TCP or a TLS session.
+trait StreamBox: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> StreamBox for T {}
+
 pub struct Client {
     addr: String,
     client_id: String,
-    stream: TcpStream,
+    stream: Box<dyn StreamBox>,
     correlation: i32,
 }
 
@@ -91,7 +95,47 @@ impl Client {
         Ok(Self {
             addr: addr.to_string(),
             client_id: "xkafka".into(),
-            stream,
+            stream: Box::new(stream),
+            correlation: 1,
+        })
+    }
+
+    /// Connect over TLS, trusting `ca_pem` as the root. The target is
+    /// addressed by IP (tests dial 127.0.0.1), so the certificate must
+    /// carry that SAN.
+    pub async fn connect_tls(addr: &str, ca_pem: &[u8]) -> Result<Self> {
+        use tokio_rustls::rustls;
+        let stream = TcpStream::connect(addr).await.map_err(|e| err(e.to_string()))?;
+        let mut roots = rustls::RootCertStore::empty();
+        let certs: Vec<_> = rustls_pemfile::certs(&mut std::io::BufReader::new(ca_pem))
+            .flatten()
+            .collect();
+        if certs.is_empty() {
+            return Err(err("no CA certificates in pem"));
+        }
+        roots.add_parsable_certificates(certs);
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| err(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+        let ip: std::net::IpAddr = addr
+            .rsplit_once(':')
+            .ok_or_else(|| err("addr form host:port"))?
+            .0
+            .parse()
+            .map_err(|e| err(format!("addr host not an IP: {e}")))?;
+        let name = rustls::pki_types::ServerName::IpAddress(ip.into());
+        let tls = connector
+            .connect(name, stream)
+            .await
+            .map_err(|e| err(format!("tls handshake: {e}")))?;
+        Ok(Self {
+            addr: addr.to_string(),
+            client_id: "xkafka".into(),
+            stream: Box::new(tls),
             correlation: 1,
         })
     }
@@ -866,7 +910,7 @@ impl Client {
             let stream = TcpStream::connect(&self.addr).await;
             match stream {
                 Ok(stream) => {
-                    self.stream = stream;
+                    self.stream = Box::new(stream);
                     self.stream
                         .write_all(&framed)
                         .await
@@ -947,7 +991,7 @@ fn batch_for(values: &[&[u8]], producer_id: i64, epoch: i16, sequence: i32, tran
     batch
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+async fn read_frame<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
     let mut size_buf = [0u8; 4];
     stream.read_exact(&mut size_buf).await.map_err(|e| err(e.to_string()))?;
     let size = i32::from_be_bytes(size_buf);

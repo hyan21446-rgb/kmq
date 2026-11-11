@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::rustls;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use xkafka_protocol::{
@@ -132,6 +134,9 @@ pub struct BrokerConfig {
     /// frames against one budget); 0 disables. Inter-broker traffic is
     /// never throttled.
     pub quota_client_bytes_per_sec: u64,
+    /// TLS listener material (PEM). Both set = TLS; unset = plaintext.
+    pub tls_cert: Option<std::path::PathBuf>,
+    pub tls_key: Option<std::path::PathBuf>,
     /// How long an in-sync replica may stay behind the leader's end offset
     /// before the leader reports it as lagging and the controller removes it
     /// from the ISR. This catches replicas whose process is alive (Raft
@@ -181,6 +186,8 @@ impl BrokerConfig {
             metrics_port: None,
             sasl_plain_users: Vec::new(),
             quota_client_bytes_per_sec: 0,
+            tls_cert: None,
+            tls_key: None,
             segment_max_bytes: 1024 * 1024 * 1024,
             persistence_mode: xkafka_storage::PersistenceMode::Durable,
             msync_interval_ms: 20,
@@ -281,14 +288,25 @@ impl Broker {
         let accept_inflight = inflight.clone();
         let sasl_users: Arc<Vec<(String, String)>> = Arc::new(config.sasl_plain_users.clone());
         let quota_limit = config.quota_client_bytes_per_sec;
+        let tls: Option<Arc<TlsSuite>> = match (&config.tls_cert, &config.tls_key) {
+            (Some(cert), Some(key)) => load_tls_suite(cert, key)
+                .map(Arc::new)
+                .or_else(|| {
+                    eprintln!("xkafka-broker failed to load TLS material; staying plaintext");
+                    None
+                }),
+            _ => None,
+        };
         let tick_ms = config.tick_ms.max(10);
+        let accept_tls = tls.clone();
         tasks.lock().await.push(tokio::spawn(async move {
-            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), quota_limit).await;
+            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), quota_limit, accept_tls).await;
         }));
         let replica_node=node.clone();let replica_io=broker.io.clone();let replica_stop=stop.clone();
+        let replica_tls = tls.clone();
         let replica_conns=Arc::new(ReplicaConnections::new());
         tasks.lock().await.push(tokio::spawn(async move {
-            replication_loop(replica_node,replica_io,replica_stop,replica_conns,tick_ms).await;
+            replication_loop(replica_node,replica_io,replica_stop,replica_conns,tick_ms,replica_tls).await;
         }));
         if config.persistence_mode == xkafka_storage::PersistenceMode::Mapped {
             let msync_node = node.clone();
@@ -302,17 +320,20 @@ impl Broker {
             }));
         }
         let txn_node=node.clone();let txn_stop=stop.clone();
-        tasks.lock().await.push(tokio::spawn(async move {txn_recovery_loop(txn_node,txn_stop,tick_ms).await;}));
+        let txn_tls = tls.clone();
+        tasks.lock().await.push(tokio::spawn(async move {txn_recovery_loop(txn_node,txn_stop,tick_ms,txn_tls).await;}));
         let isr_io=broker.io.clone();let isr_stop=stop.clone();
         tasks.lock().await.push(tokio::spawn(async move {isr_watch_loop(isr_io,isr_stop).await;}));
         let report_node=node.clone();let report_stop=stop.clone();
-        tasks.lock().await.push(tokio::spawn(async move {isr_report_loop(report_node,report_stop,tick_ms).await;}));
+        let report_tls = tls.clone();
+        tasks.lock().await.push(tokio::spawn(async move {isr_report_loop(report_node,report_stop,tick_ms,report_tls).await;}));
         let tick_node = node.clone();
         let tick_stop = stop.clone();
+        let tick_tls = tls.clone();
         let tick_notify = notify;
         let tick_inflight = inflight;
         tasks.lock().await.push(tokio::spawn(async move {
-            tick_loop(tick_node, tick_stop, tick_notify, tick_inflight, tick_ms).await;
+            tick_loop(tick_node, tick_stop, tick_notify, tick_inflight, tick_ms, tick_tls).await;
         }));
         Ok(broker)
     }
@@ -363,6 +384,65 @@ impl Broker {
     }
 }
 
+/// Any byte stream the serve loop and outbound dials can talk to — a
+/// plain TCP socket or a TLS session over one.
+pub(crate) trait AnyStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AnyStream for T {}
+pub(crate) type BoxStream = Box<dyn AnyStream>;
+
+/// TLS material shared by the listener and the outbound dials: the same
+/// self-signed pair vouches for both directions.
+pub(crate) struct TlsSuite {
+    pub acceptor: TlsAcceptor,
+    pub connector: TlsConnector,
+}
+
+pub(crate) fn load_tls_suite(cert_path: &std::path::Path, key_path: &std::path::Path) -> Option<TlsSuite> {
+    use std::io::BufReader;
+    let cert_file = std::fs::File::open(cert_path).ok()?;
+    let key_file = std::fs::File::open(key_path).ok()?;
+    let certs: Vec<rustls::pki_types::CertificateDer> =
+        rustls_pemfile::certs(&mut BufReader::new(cert_file)).flatten().collect();
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file)).ok()??;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_no_client_auth()
+        .with_single_cert(certs.clone(), key)
+        .ok()?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(certs);
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Some(TlsSuite {
+        acceptor: TlsAcceptor::from(Arc::new(server_config)),
+        connector: TlsConnector::from(Arc::new(client_config)),
+    })
+}
+
+/// Broker-to-peer connection: TLS-wrapped when configured, plain TCP
+/// otherwise. Outbound callers (Raft, ISR, markers, replica drains) all
+/// route through here so the TLS decision stays in one place.
+pub(crate) async fn dial(addr: &str, tls: Option<&TlsConnector>) -> Option<BoxStream> {
+    let stream = tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    match tls {
+        Some(connector) => {
+            let host = addr.rsplit_once(':')?.0;
+            let ip: std::net::IpAddr = host.parse().ok()?;
+            let name = rustls::pki_types::ServerName::IpAddress(ip.into());
+            connector.connect(name, stream).await.ok().map(|stream| Box::new(stream) as BoxStream)
+        }
+        None => Some(Box::new(stream) as BoxStream),
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     node: Arc<Mutex<Node>>,
@@ -373,6 +453,7 @@ async fn accept_loop(
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
     quota_limit: u64,
+    tls: Option<Arc<TlsSuite>>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -389,8 +470,23 @@ async fn accept_loop(
                 let inflight = inflight.clone();
                 let sasl_users = sasl_users.clone();
                 let quota_limit = quota_limit;
+                let tls = tls.clone();
                 let handle = tokio::spawn(async move {
-                    let _ = serve(stream, node, io, stop, notify, inflight, sasl_users, quota_limit).await;
+                    // TLS mode: the handshake runs before anything the
+                    // serve loop touches (SASL, quotas, dispatch) — the
+                    // gates operate on the decrypted stream.
+                    let _ = match tls.as_ref() {
+                        Some(suite) => match suite.acceptor.accept(stream).await {
+                            Ok(tls_stream) => {
+                                serve(tls_stream, node, io, stop, notify, inflight, sasl_users, quota_limit, tls.clone()).await
+                            }
+                            Err(error) => {
+                                eprintln!("xkafka-broker tls handshake failed: {error}");
+                                Ok(())
+                            }
+                        },
+                        None => serve(stream, node, io, stop, notify, inflight, sasl_users, quota_limit, tls).await,
+                    };
                 });
                 tasks.lock().await.push(handle);
             }
@@ -404,6 +500,7 @@ async fn tick_loop(
     notify: Arc<Notify>,
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     tick_ms: u64,
+    tls: Option<Arc<TlsSuite>>,
 ) {
     loop {
         tokio::select! {
@@ -417,7 +514,7 @@ async fn tick_loop(
             let mut guard = node.lock().await;
             guard.tick(now_ms());
         }
-        pump(&node, &inflight).await;
+        pump(&node, &inflight, tls.as_ref().cloned()).await;
     }
 }
 
@@ -432,6 +529,7 @@ async fn replication_loop(
     stop: Arc<AtomicBool>,
     conns: Arc<ReplicaConnections>,
     tick_ms: u64,
+    tls: Option<Arc<TlsSuite>>,
 ) {
     let mut jobs=tokio::task::JoinSet::new();
     let mut inflight=BTreeSet::new();
@@ -458,6 +556,7 @@ async fn replication_loop(
                     if !inflight.insert(key.clone()) {continue;}
                     let io=io.clone();
                     let conns=conns.clone();
+                    let tls=tls.clone();
                     jobs.spawn(async move {
                         // Drain: whenever a fetch advanced the log, fetch again right
                         // away. The follow-up both pulls the next batch and reports the
@@ -467,7 +566,7 @@ async fn replication_loop(
                         let mut pending=0usize;
                         let mut retries=0usize;
                         loop {
-                            let body=match tokio::time::timeout(Duration::from_secs(1),replica_fetch(&conns,&fetch)).await {
+                            let body=match tokio::time::timeout(Duration::from_secs(1),replica_fetch(&conns,&fetch,tls.as_deref().map(|suite| &suite.connector))).await {
                                 Ok(Some(body))=>{retries=0;body}
                                 // A failed fetch must not turn into a connect
                                 // storm: many partitions failing at once would
@@ -517,7 +616,7 @@ async fn replication_loop(
 /// markers did not. Runs forever; a transaction stays pending until markers and
 /// offsets are applied, so a crash or a remote failure is retried, not redone
 /// with a different outcome.
-async fn txn_recovery_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms: u64) {
+async fn txn_recovery_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms: u64, tls: Option<Arc<TlsSuite>>) {
     // Decisions are rare and only pending after a failure, so this loop is idle
     // in steady state and deliberately slower than the Raft tick.
     let mut tick = tokio::time::interval(Duration::from_millis(tick_ms.max(500)));
@@ -537,7 +636,7 @@ async fn txn_recovery_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_m
         for job in jobs {
             let mut failed = false;
             for marker in &job.targets {
-                if let Err(error) = send_marker(marker).await {
+                if let Err(error) = send_marker(marker, tls.as_deref().map(|suite| &suite.connector)).await {
                     let due = last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
                     if due {
                         eprintln!(
@@ -571,7 +670,7 @@ async fn isr_watch_loop(io: Arc<DataPlane>, stop: Arc<AtomicBool>) {
 
 /// Delivers partition-leader ISR reports to the controller so a replica that
 /// caught up can rejoin the in-sync set.
-async fn isr_report_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms: u64) {
+async fn isr_report_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms: u64, tls: Option<Arc<TlsSuite>>) {
     let mut tick = tokio::time::interval(Duration::from_millis(tick_ms.max(100)));
     let mut last_log: Option<tokio::time::Instant> = None;
     loop {
@@ -595,7 +694,7 @@ async fn isr_report_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms:
             continue;
         };
         for report in reports {
-            if let Err(error) = send_isr_report(&addr, &report).await {
+            if let Err(error) = send_isr_report(&addr, &report, tls.as_deref().map(|suite| &suite.connector)).await {
                 let due = last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
                 if due {
                     eprintln!(
@@ -609,7 +708,7 @@ async fn isr_report_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms:
     }
 }
 
-async fn pump(node: &Arc<Mutex<Node>>, inflight: &Arc<Mutex<BTreeSet<i32>>>) {
+async fn pump(node: &Arc<Mutex<Node>>, inflight: &Arc<Mutex<BTreeSet<i32>>>, tls: Option<Arc<TlsSuite>>) {
     let outbound = {
         let mut guard = node.lock().await;
         let outbound = guard.take_outbound();
@@ -628,8 +727,9 @@ async fn pump(node: &Arc<Mutex<Node>>, inflight: &Arc<Mutex<BTreeSet<i32>>>) {
     for (peer, addr, message) in outbound {
         let node = node.clone();
         let inflight = inflight.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
-            let result = raft_rpc(&addr, &message).await;
+            let result = raft_rpc(&addr, &message, tls.as_deref().map(|suite| &suite.connector)).await;
             inflight.lock().await.remove(&peer);
             match result {
                 Ok(response) => {
@@ -686,8 +786,8 @@ impl Quota {
     }
 }
 
-async fn serve(
-    mut stream: TcpStream,
+async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
     node: Arc<Mutex<Node>>,
     io: Arc<DataPlane>,
     stop: Arc<AtomicBool>,
@@ -695,6 +795,7 @@ async fn serve(
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
     quota_limit: u64,
+    tls: Option<Arc<TlsSuite>>,
 ) -> Result<(), BrokerError> {
     // Client quota tracker: charged per request/response frame, throttled
     // before the next request is served. The first frame classifies the
@@ -847,7 +948,7 @@ async fn serve(
             let mut guard = node.lock().await;
             dispatch(&mut guard, header.api_key, header.api_version, body)
         };
-        pump(&node, &inflight).await;
+        pump(&node, &inflight, tls.as_ref().cloned()).await;
         match action {
             Action::Close => {
                 eprintln!("xkafka-broker dispatch close api={} version={}", header.api_key, header.api_version);
@@ -877,7 +978,7 @@ async fn serve(
             Action::Markers(job) => {
                 let mut failed = false;
                 for marker in &job.targets {
-                    if let Err(error) = send_marker(marker).await {
+                    if let Err(error) = send_marker(marker, tls.as_deref().map(|suite| &suite.connector)).await {
                         eprintln!(
                             "xkafka-broker remote marker failed id={} topic={} partition={} addr={} error={error}",
                             job.transactional_id, marker.topic, marker.partition, marker.addr
@@ -906,8 +1007,8 @@ async fn serve(
     Ok(())
 }
 
-async fn write_fetch(
-    stream: &mut TcpStream,
+async fn write_fetch<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
     io: &Arc<DataPlane>,
     header: &RequestHeader,
     req: &FetchRequest,
@@ -1089,13 +1190,13 @@ fn version_ok(api: i16, version: i16) -> bool {
     supported_apis().into_iter().any(|(key, min, max)| key == api && version >= min && version <= max)
 }
 
-async fn write_response(stream: &mut TcpStream, api: i16, version: i16, correlation: i32, body: &[u8]) -> Result<(), BrokerError> {
+async fn write_response<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S, api: i16, version: i16, correlation: i32, body: &[u8]) -> Result<(), BrokerError> {
     let version = if api == API_VERSIONS { version.min(V_API_VERSIONS).max(0) } else { version };
     let framed = encode_response(api, version, correlation, body);
     stream.write_all(&framed).await.map_err(|e| BrokerError(e.to_string()))
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, BrokerError> {
+async fn read_frame<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, BrokerError> {
     let mut size_buf = [0u8; 4];
     stream.read_exact(&mut size_buf).await.map_err(|e| BrokerError(e.to_string()))?;
     let size = i32::from_be_bytes(size_buf);
@@ -1107,11 +1208,14 @@ async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, BrokerError> {
     Ok(buf)
 }
 
-async fn raft_rpc(addr: &str, message: &RaftMessage) -> Result<xkafka_protocol::RaftResponse, BrokerError> {
-    let mut stream = tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+async fn raft_rpc(
+    addr: &str,
+    message: &RaftMessage,
+    tls: Option<&TlsConnector>,
+) -> Result<xkafka_protocol::RaftResponse, BrokerError> {
+    let mut stream = dial(addr, tls)
         .await
-        .map_err(|_| BrokerError("raft connect timeout".into()))?
-        .map_err(|e| BrokerError(e.to_string()))?;
+        .ok_or_else(|| BrokerError("raft connect failed".into()))?;
     let header = encode_request_header(&RequestHeader {
         api_key: RAFT,
         api_version: V_RAFT,
@@ -1126,11 +1230,14 @@ async fn raft_rpc(addr: &str, message: &RaftMessage) -> Result<xkafka_protocol::
     decode_raft_response(body).map_err(|e| BrokerError(e.to_string()))
 }
 
-async fn send_isr_report(addr: &str, report: &IsrReport) -> Result<(), BrokerError> {
-    let mut stream = tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+async fn send_isr_report(
+    addr: &str,
+    report: &IsrReport,
+    tls: Option<&TlsConnector>,
+) -> Result<(), BrokerError> {
+    let mut stream = dial(addr, tls)
         .await
-        .map_err(|_| BrokerError("isr report connect timeout".into()))?
-        .map_err(|e| BrokerError(e.to_string()))?;
+        .ok_or_else(|| BrokerError("isr report connect failed".into()))?;
     let header = encode_request_header(&RequestHeader {
         api_key: ISR_REPORT,
         api_version: V_ISR_REPORT,
@@ -1167,7 +1274,7 @@ enum ReplicaBody {
 /// Reconnecting per fetch exhausted the ephemeral port range under continuous
 /// replication (16K TIME_WAIT on macOS, `connect` failing with `os error 49`).
 struct ReplicaConnections {
-    idle: std::sync::Mutex<HashMap<(String, i32), (String, TcpStream)>>,
+    idle: std::sync::Mutex<HashMap<(String, i32), (String, BoxStream)>>,
 }
 
 impl ReplicaConnections {
@@ -1177,7 +1284,7 @@ impl ReplicaConnections {
         }
     }
 
-    fn take(&self, fetch: &ReplicaFetch) -> Option<TcpStream> {
+    fn take(&self, fetch: &ReplicaFetch) -> Option<BoxStream> {
         let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
         match idle.remove(&(fetch.topic.clone(), fetch.partition)) {
             Some((addr, stream)) if addr == fetch.addr => Some(stream),
@@ -1185,7 +1292,7 @@ impl ReplicaConnections {
         }
     }
 
-    fn put(&self, fetch: &ReplicaFetch, stream: TcpStream) {
+    fn put(&self, fetch: &ReplicaFetch, stream: BoxStream) {
         let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
         idle.insert(
             (fetch.topic.clone(), fetch.partition),
@@ -1203,10 +1310,10 @@ impl ReplicaConnections {
     }
 }
 
-async fn replica_fetch(conns: &ReplicaConnections, fetch: &ReplicaFetch) -> Option<ReplicaBody> {
+async fn replica_fetch(conns: &ReplicaConnections, fetch: &ReplicaFetch, tls: Option<&TlsConnector>) -> Option<ReplicaBody> {
     let (mut stream, mut reused) = match conns.take(fetch) {
         Some(stream) => (stream, true),
-        None => (connect_replica(fetch).await?, false),
+        None => (connect_replica(fetch, tls).await?, false),
     };
     loop {
         match fetch_once(&mut stream, fetch).await {
@@ -1220,7 +1327,7 @@ async fn replica_fetch(conns: &ReplicaConnections, fetch: &ReplicaFetch) -> Opti
                 // a skipped drain step (and a 500ms stall on the dead socket).
                 if reused {
                     reused = false;
-                    if let Some(fresh) = connect_replica(fetch).await {
+                    if let Some(fresh) = connect_replica(fetch, tls).await {
                         stream = fresh;
                         continue;
                     }
@@ -1236,19 +1343,12 @@ async fn replica_fetch(conns: &ReplicaConnections, fetch: &ReplicaFetch) -> Opti
     }
 }
 
-async fn connect_replica(fetch: &ReplicaFetch) -> Option<TcpStream> {
-    match tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&fetch.addr)).await {
-        Ok(Ok(stream)) => Some(stream),
-        Ok(Err(error)) => {
+async fn connect_replica(fetch: &ReplicaFetch, tls: Option<&TlsConnector>) -> Option<BoxStream> {
+    match dial(&fetch.addr, tls).await {
+        Some(stream) => Some(stream),
+        None => {
             eprintln!(
-                "xkafka-broker replica fetch failed topic={} partition={} addr={} error={error}",
-                fetch.topic, fetch.partition, fetch.addr
-            );
-            None
-        }
-        Err(_) => {
-            eprintln!(
-                "xkafka-broker replica fetch failed topic={} partition={} addr={} error=connect timeout",
+                "xkafka-broker replica fetch failed topic={} partition={} addr={}",
                 fetch.topic, fetch.partition, fetch.addr
             );
             None
@@ -1258,7 +1358,7 @@ async fn connect_replica(fetch: &ReplicaFetch) -> Option<TcpStream> {
 
 /// One fetch round trip on an established stream. An `Err` means the stream
 /// cannot be pooled again; `Ok` (including a divergence) leaves it usable.
-async fn fetch_once(stream: &mut TcpStream, fetch: &ReplicaFetch) -> std::result::Result<ReplicaBody, String> {
+async fn fetch_once(stream: &mut BoxStream, fetch: &ReplicaFetch) -> std::result::Result<ReplicaBody, String> {
     let request = FetchRequest {
         replica_id: fetch.follower_id,
         max_wait_ms: 50,
@@ -1329,11 +1429,14 @@ async fn fetch_once(stream: &mut TcpStream, fetch: &ReplicaFetch) -> std::result
     })
 }
 
-async fn send_marker(marker: &crate::node::RemoteMarker) -> Result<(), BrokerError> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(&marker.addr))
-        .await
-        .map_err(|_| BrokerError(format!("marker connect timeout {}", marker.addr)))?
-        .map_err(|error| BrokerError(error.to_string()))?;
+async fn send_marker(marker: &crate::node::RemoteMarker, tls: Option<&TlsConnector>) -> Result<(), BrokerError> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        dial(&marker.addr, tls),
+    )
+    .await
+    .map_err(|_| BrokerError(format!("marker connect timeout {}", marker.addr)))?
+    .ok_or_else(|| BrokerError(format!("marker connect failed {}", marker.addr)))?;
     let body = encode_produce_request(&ProduceRequest {
         transactional_id: None,
         acks: 1,
@@ -1479,7 +1582,7 @@ mod tests {
         let fetch = replica_fetch_fixture("replica-reuse", 0, &addr);
         for round in 0..3 {
             assert!(
-                replica_fetch(&conns, &fetch).await.is_some(),
+                replica_fetch(&conns, &fetch, None).await.is_some(),
                 "drain {round} must use the pooled connection"
             );
         }
@@ -1498,13 +1601,13 @@ mod tests {
         let conns = ReplicaConnections::new();
         let old = replica_fetch_fixture("moved", 3, &placeholder_addr);
         let stream = TcpStream::connect(&placeholder_addr).await.unwrap();
-        conns.put(&old, stream);
+        conns.put(&old, Box::new(stream));
         assert!(
             conns.take(&old).is_some(),
             "the cached stream is handed out for the same leader"
         );
         let stream = TcpStream::connect(&placeholder_addr).await.unwrap();
-        conns.put(&old, stream);
+        conns.put(&old, Box::new(stream));
 
         let moved = replica_fetch_fixture("moved", 3, "127.0.0.1:1");
         assert!(
@@ -1530,9 +1633,9 @@ mod tests {
         let kept = replica_fetch_fixture("live", 0, &addr);
         let pruned = replica_fetch_fixture("deleted", 0, &addr);
         let stream = TcpStream::connect(&addr).await.unwrap();
-        conns.put(&kept, stream);
+        conns.put(&kept, Box::new(stream));
         let stream = TcpStream::connect(&addr).await.unwrap();
-        conns.put(&pruned, stream);
+        conns.put(&pruned, Box::new(stream));
 
         let mut plan = std::collections::BTreeSet::new();
         plan.insert(("live".to_string(), 0));
