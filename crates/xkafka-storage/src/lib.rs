@@ -645,6 +645,35 @@ impl Log {
         Ok(new_start)
     }
 
+    /// Size-based retention: drop sealed segments entirely under the HW,
+    /// oldest first, while the retained bytes exceed `max_bytes`. Same safety
+    /// rules as the time-based path — the active segment and data at or past
+    /// the HW are never touched, so acks=all replicas never lose what they
+    /// are still waiting on. Returns the new log start offset.
+    pub fn enforce_retention_bytes(&mut self, max_bytes: u64) -> Result<i64> {
+        let total = |segments: &[Segment]| -> u64 { segments.iter().map(|segment| segment.len).sum() };
+        while self.segments.len() > 1 && total(&self.segments) > max_bytes {
+            if self.segments[0].next_offset > self.hw {
+                break;
+            }
+            let segment = self.segments.remove(0);
+            let log_path = segment.path.clone();
+            let index_path = segment.path.with_extension("index");
+            drop(segment); // unmap and close before unlinking
+            let _ = fs::remove_file(&log_path);
+            let _ = fs::remove_file(&index_path);
+            self.directory_dirty = true;
+        }
+        let new_start = self.segments[0].base_offset;
+        if new_start != self.log_start {
+            self.log_start = new_start;
+            self.txns.drop_below(new_start);
+            self.rewrite_txn_snapshot();
+            self.flush()?;
+        }
+        Ok(new_start)
+    }
+
     /// Appends not-yet-persisted transaction events to the snapshot. The
     /// snapshot is advisory, so write failures are swallowed: the next open
     /// simply rescans the difference from the segment indexes.
@@ -1084,6 +1113,38 @@ mod tests {
         assert_eq!(log.offset_for_timestamp(1_000).unwrap().0, 0, "exact hits return the batch base");
         assert_eq!(log.offset_for_timestamp(500).unwrap().0, 0, "before the log still returns the first batch");
         assert!(log.offset_for_timestamp(9_999).is_none(), "past the end matches nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_retention_drops_oldest_sealed_segments_under_the_cap() {
+        let dir = std::env::temp_dir().join(format!("xk-size-retention-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Tiny segments: every append seals the previous one.
+        let mut log = Log::open(&dir, 90).unwrap();
+        for index in 0..4u8 {
+            log.append(&batch(&[index; 40]), 0).unwrap();
+        }
+        assert!(log.segments.len() >= 3, "several sealed segments exist");
+        log.set_high_watermark(log.leo()).unwrap();
+        let before = log.log_start();
+
+        // A cap below the total drops the oldest sealed segments only; the
+        // active segment always survives.
+        let removed = log.enforce_retention_bytes(90).unwrap();
+        assert!(removed > before, "the oldest segments were dropped: {before} -> {removed}");
+        assert!(log.segments.len() >= 1, "the active segment survives");
+        assert_eq!(log.log_start(), removed);
+        let retained: u64 = log.segments.iter().map(|segment| segment.len).sum();
+        assert!(retained <= 90 + log.segments.last().unwrap().len,
+            "retained bytes are within the cap plus the active segment");
+
+        // Data past the new log start is still readable and the log reopens
+        // with the same view.
+        let expected = log.log_start();
+        drop(log);
+        let log = Log::open(&dir, 90).unwrap();
+        assert_eq!(log.log_start(), expected);
         let _ = fs::remove_dir_all(&dir);
     }
 

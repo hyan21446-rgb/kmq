@@ -344,29 +344,40 @@ impl Node {
         self.resolve_commit_waits(now_ms);
     }
 
-    /// Time-based retention sweep: for every topic carrying `retention.ms`,
-    /// drop expired sealed segments on its partition logs. Runs on each tick;
-    /// per-partition cost is one stat() on the active segment plus a cheap
-    /// expiry check on sealed ones, so frequent sweeps are harmless.
-    /// Topics without an explicit `retention.ms` are never swept.
+    /// Retention sweep: for every topic carrying `retention.ms` (time) or
+    /// `retention.bytes` (size), drop eligible sealed segments on its
+    /// partition logs. Runs on each tick; per-partition cost is one stat() on
+    /// the active segment plus a cheap check on sealed ones, so frequent
+    /// sweeps are harmless. Topics without either config are never swept.
     fn enforce_retention(&mut self) {
-        let plans: Vec<(String, Vec<i32>, u64)> = self
+        let plans: Vec<(String, Vec<i32>, Option<u64>, Option<u64>)> = self
             .image
             .topics
             .values()
             .filter_map(|topic| {
-                let retention_ms = topic.configs.get("retention.ms")?.parse::<u64>().ok()?;
+                let retention_ms = topic.configs.get("retention.ms").and_then(|value| value.parse::<u64>().ok());
+                let retention_bytes =
+                    topic.configs.get("retention.bytes").and_then(|value| value.parse::<u64>().ok());
+                if retention_ms.is_none() && retention_bytes.is_none() {
+                    return None;
+                }
                 Some((
                     topic.name.clone(),
                     topic.partitions.keys().copied().collect(),
                     retention_ms,
+                    retention_bytes,
                 ))
             })
             .collect();
-        for (topic, partitions, retention_ms) in plans {
+        for (topic, partitions, retention_ms, retention_bytes) in plans {
             for partition in partitions {
                 if let Some(log) = self.logs.get(&topic, partition) {
-                    let _ = log.with_log(|log| log.enforce_retention(Duration::from_millis(retention_ms)));
+                    if let Some(retention_ms) = retention_ms {
+                        let _ = log.with_log(|log| log.enforce_retention(Duration::from_millis(retention_ms)));
+                    }
+                    if let Some(retention_bytes) = retention_bytes {
+                        let _ = log.with_log(|log| log.enforce_retention_bytes(retention_bytes));
+                    }
                 }
             }
         }
@@ -3061,6 +3072,17 @@ fn normalize_topic_configs(raw: &[(String, Option<String>)]) -> Result<Vec<(Stri
                     _ => return Err(INVALID_CONFIG),
                 }
             }
+            // Size-based retention, bytes per partition. A zero cap would
+            // delete the log down to its active segment on every sweep, so
+            // require at least one byte.
+            "retention.bytes" => {
+                match value.as_deref().map(str::trim).and_then(|text| text.parse::<u64>().ok()) {
+                    Some(retention_bytes) if retention_bytes >= 1 => {
+                        configs.push((key.clone(), retention_bytes.to_string()))
+                    }
+                    _ => return Err(INVALID_CONFIG),
+                }
+            }
             _ => continue,
         }
     }
@@ -4154,6 +4176,29 @@ mod tests {
         batch.base_sequence = sequence;
         batch.attributes = 0x10;
         encode_batch(&batch).unwrap()
+    }
+
+    #[test]
+    fn size_retention_sweeps_via_the_tick_from_the_topic_config() {
+        let dir = scratch("size-retention-tick");
+        let mut cfg = crate::BrokerConfig::new(1, &dir);
+        cfg.segment_max_bytes = 90;
+        let mut node = Node::open(&cfg, 1).unwrap();
+        assert_eq!(create_topic_with(&mut node, "orders", &[("retention.bytes", "1")]), NONE);
+        // The config rejection path: a zero cap is invalid.
+        assert_eq!(create_topic_with(&mut node, "bad", &[("retention.bytes", "0")]), INVALID_CONFIG);
+
+        // Fill the partition so several segments seal, advance the HW past
+        // them, and let one tick sweep: with a 1-byte cap every sealed
+        // segment under the HW goes.
+        for index in 0..5u8 {
+            assert_eq!(produce_raw(&mut node, None, "orders", 0, plain_batch(&[index; 40])), NONE);
+        }
+        node.refresh_hw("orders", 0).ok();
+        node.tick(0);
+        let start = node.logs.get("orders", 0).map(|log| log.log_start()).expect("the partition log");
+        assert!(start > 0, "the tick swept the sealed prefix down to the cap: start={start}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
