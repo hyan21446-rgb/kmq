@@ -387,17 +387,26 @@ impl Node {
     /// throttles itself, so calling every tick is cheap (one clock check per
     /// partition).
     fn compact_topics(&mut self, now_ms: u64) {
-        let topics: Vec<(String, Vec<i32>)> = self
+        /// Kafka's default delete retention: 24h.
+        const DEFAULT_DELETE_RETENTION_MS: u64 = 86_400_000;
+        let topics: Vec<(String, Vec<i32>, u64)> = self
             .image
             .topics
             .values()
             .filter(|topic| topic.configs.get("cleanup.policy").map(String::as_str) == Some("compact"))
-            .map(|topic| (topic.name.clone(), topic.partitions.keys().copied().collect()))
+            .map(|topic| {
+                let delete_retention = topic
+                    .configs
+                    .get("delete.retention.ms")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(DEFAULT_DELETE_RETENTION_MS);
+                (topic.name.clone(), topic.partitions.keys().copied().collect(), delete_retention)
+            })
             .collect();
-        for (topic, partitions) in topics {
+        for (topic, partitions, delete_retention) in topics {
             for partition in partitions {
                 if let Some(log) = self.logs.get(&topic, partition) {
-                    let _ = log.with_log(|log| log.compact_at(now_ms));
+                    let _ = log.with_log(|log| log.compact_at(now_ms, delete_retention));
                 }
             }
         }
@@ -3063,6 +3072,17 @@ fn normalize_topic_configs(raw: &[(String, Option<String>)]) -> Result<Vec<(Stri
                     _ => return Err(INVALID_CONFIG),
                 }
             }
+            // How long a compaction tombstone survives its batch timestamp
+            // before being dropped physically. Same 1000ms floor as
+            // retention.ms so a misconfigured zero can't shred deletes.
+            "delete.retention.ms" => {
+                match value.as_deref().map(str::trim).and_then(|text| text.parse::<u64>().ok()) {
+                    Some(delete_retention) if delete_retention >= 1_000 => {
+                        configs.push((key.clone(), delete_retention.to_string()))
+                    }
+                    _ => return Err(INVALID_CONFIG),
+                }
+            }
             _ => continue,
         }
     }
@@ -4156,6 +4176,64 @@ mod tests {
         batch.base_sequence = sequence;
         batch.attributes = 0x10;
         encode_batch(&batch).unwrap()
+    }
+
+    #[test]
+    fn delete_retention_ms_reaches_the_log_via_the_tick() {
+        let dir = scratch("delete-retention");
+        let mut cfg = crate::BrokerConfig::new(1, &dir);
+        cfg.segment_max_bytes = 60;
+        let mut node = Node::open(&cfg, 1).unwrap();
+        // Garbage and sub-second values are rejected.
+        assert_eq!(create_topic_with(&mut node, "bad", &[("delete.retention.ms", "soon")]), INVALID_CONFIG);
+        assert_eq!(create_topic_with(&mut node, "bad", &[("delete.retention.ms", "0")]), INVALID_CONFIG);
+        assert_eq!(
+            create_topic_with(
+                &mut node,
+                "state",
+                &[("cleanup.policy", "compact"), ("delete.retention.ms", "1000")]
+            ),
+            NONE
+        );
+
+        let keyed = |key: &[u8], value: Option<&[u8]>| {
+            encode_batch(&RecordBatch::new(vec![Record {
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: Some(key.to_vec()),
+                value: value.map(|value| value.to_vec()),
+                headers: Vec::new(),
+            }]))
+            .unwrap()
+        };
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"a", Some(b"v1"))), NONE);
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"a", None)), NONE);
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"b", Some(b"b1"))), NONE);
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"x", Some(b"x1"))), NONE);
+        node.refresh_hw("state", 0).ok();
+        // Round 1 at a small clock: the fresh tombstone survives.
+        node.tick(1_000);
+        // Round 2 past retention (and the throttle interval): the tombstone
+        // and the value it deleted are both gone physically.
+        node.tick(2_000_000_000_000_000);
+        let keys: Vec<Vec<u8>> = {
+            let log = node.logs.get("state", 0).expect("the partition log");
+            let raw = log
+                .with_log(|log| {
+                    log.set_high_watermark(log.leo())?;
+                    let read = log.read(log.log_start(), 4096, log.high_watermark())?;
+                    Ok(read.records)
+                })
+                .unwrap_or_default();
+            decode_batches(&raw)
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|batch| batch.records)
+                .map(|record| record.key.unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(keys, vec![b"b".to_vec(), b"x".to_vec()], "a is physically gone after retention");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
