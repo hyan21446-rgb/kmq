@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xkafka-protocol",
+    "crates/xkafka-storage",
+    "crates/xkafka-metadata",
+    "crates/xkafka-raft",
+    "crates/xkafka-coordinator",
+    "crates/xkafka-client",
+    "crates/xkafka-broker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false

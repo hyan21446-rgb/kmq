@@ -1,0 +1,1324 @@
+//! Kafka broker entry point.
+//!
+//! One TCP listener serves the pinned request versions and API 102 Raft
+//! messages. A background tick drives elections, group rebalance, and replica
+//! fetch.
+
+#![forbid(unsafe_code)]
+
+mod node;
+mod data_plane;
+mod routing;
+use data_plane::DataPlane;
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
+use xkafka_protocol::{
+    broker_api_versions, decode_add_offsets_request, decode_add_partitions_request,
+    decode_api_versions_request, decode_create_topics_request, decode_end_txn_request,
+    decode_fetch_request, decode_find_coordinator_request, decode_heartbeat_request,
+    decode_init_producer_id_request, decode_join_group_request, decode_leave_group_request,
+    decode_list_offsets_request, decode_metadata_request, decode_offset_commit_request,
+    decode_offset_fetch_request, decode_produce_request, decode_raft_message, decode_raft_response,
+    decode_isr_report, decode_isr_report_response,
+    decode_alter_configs_request, decode_create_partitions_request,
+    decode_delete_topics_request, decode_describe_configs_request, decode_describe_groups_request,
+    decode_request_header, decode_sync_group_request, decode_txn_offset_commit_request,
+    decode_produce_response, encode_api_versions_response, encode_fetch_request, encode_produce_request,
+    encode_raft_message, encode_raft_response, encode_isr_report, encode_isr_report_response,
+    encode_request_header, encode_response, encode_simple_error,
+    frame, supported_apis, FetchPartition, FetchRequest, FetchTopic, ProducePartition, ProduceRequest,
+    ProduceTopic, RaftMessage, RequestHeader, SimpleErrorResponse, ADD_OFFSETS_TO_TXN,
+    ADD_PARTITIONS_TO_TXN, ALTER_CONFIGS, API_VERSIONS, CREATE_PARTITIONS, CREATE_TOPICS, DELETE_TOPICS, DESCRIBE_CONFIGS,
+    DESCRIBE_GROUPS, END_TXN, FETCH, FIND_COORDINATOR, HEARTBEAT,
+    INIT_PRODUCER_ID, INVALID_REQUEST, ISR_REPORT, JOIN_GROUP, LEAVE_GROUP, LIST_GROUPS, LIST_OFFSETS, METADATA, NONE,
+    OFFSET_COMMIT, OFFSET_FETCH, OFFSET_OUT_OF_RANGE, PRODUCE, RAFT, SYNC_GROUP, TXN_OFFSET_COMMIT,
+    V_ADD_OFFSETS_TO_TXN,
+    V_ADD_PARTITIONS_TO_TXN, V_ALTER_CONFIGS, V_API_VERSIONS, V_CREATE_PARTITIONS,
+    V_CREATE_TOPICS, V_DELETE_TOPICS, V_DESCRIBE_CONFIGS, V_DESCRIBE_GROUPS, V_END_TXN, V_FETCH,
+    V_FIND_COORDINATOR, V_HEARTBEAT, V_INIT_PRODUCER_ID,
+    V_ISR_REPORT, V_JOIN_GROUP, V_LEAVE_GROUP, V_LIST_GROUPS, V_LIST_OFFSETS, V_METADATA, V_OFFSET_COMMIT,
+    V_OFFSET_FETCH, V_PRODUCE, V_RAFT, V_SYNC_GROUP, V_TXN_OFFSET_COMMIT,
+    IsrReport,
+};
+
+use crate::node::{now_ms, Action, Node, ReplicaFetch};
+
+const MAX_FRAME: i32 = 100 * 1024 * 1024;
+
+/// Buffered replica bytes a follower may hold before syncing, bounding how much
+/// acknowledged data a follower can lose if the whole machine dies.
+const REPLICA_FLUSH_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct BrokerError(pub String);
+
+impl std::fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+#[derive(Clone, Debug)]
+pub struct Voter {
+    pub id: i32,
+    pub host: String,
+    pub port: i32,
+}
+
+/// Default cap on concurrent blocking I/O tasks (fsync, reads, replica drains)
+/// in the data plane. Swept in `docs/performance.md`.
+pub const DEFAULT_IO_SLOTS: u32 = 16;
+
+pub struct BrokerConfig {
+    pub node_id: i32,
+    pub advertised_host: String,
+    pub bind_host: String,
+    pub listen_port: u16,
+    pub dir: PathBuf,
+    pub voters: Vec<Voter>,
+    pub cluster_id: Option<String>,
+    pub election_ticks: u32,
+    pub tick_ms: u64,
+    pub rebalance_delay_ms: u64,
+    pub allow_auto_topic_creation: bool,
+    /// Broker default for `acks=all`. Topics may override it with the
+    /// `min.insync.replicas` topic config.
+    pub min_insync_replicas: i32,
+    /// Ticks a voter may stay silent before the controller drops it from every
+    /// ISR. Interpreted in the leader's own tick count.
+    pub isr_timeout_ticks: u32,
+    /// Cap on concurrent blocking I/O tasks (fsync, reads, replica drains)
+    /// inside the data plane. More slots let wide topics overlap their fsyncs,
+    /// at the cost of deeper disk queues; see `docs/performance.md` for the
+    /// sweep that picked the default.
+    pub io_slots: u32,
+    /// Partition count of `__consumer_offsets`. Group duty spreads across the
+    /// partition leaders (Kafka's `offsets.topic.num.partitions`, default 50;
+    /// 8 keeps test clusters light while still spreading coordinator load).
+    pub offsets_topic_partitions: i32,
+    /// Committed Raft entries between metadata snapshots. Each snapshot also
+    /// compacts `raft.log`, so this bounds the physical metadata log length;
+    /// lagging followers catch up through InstallSnapshot.
+    pub snapshot_interval: i64,
+    /// Optional HTTP port serving Prometheus text metrics at `/metrics`.
+    /// None (the default) keeps the broker protocol-only.
+    pub metrics_port: Option<u16>,
+    /// How long an in-sync replica may stay behind the leader's end offset
+    /// before the leader reports it as lagging and the controller removes it
+    /// from the ISR. This catches replicas whose process is alive (Raft
+    /// heartbeats keep arriving) but whose replication is stalled.
+    pub replica_lag_timeout_ms: u64,
+    /// How many records an in-sync replica may fall behind the leader's end
+    /// offset before the leader reports it as lagging regardless of whether it
+    /// is still advancing (Kafka's `replica.lag.max.messages`). `u64::MAX`
+    /// disables the count and keeps the time-only judgment: a replica that is
+    /// slower than the writer but still moving is never shrunk.
+    pub replica_lag_max_records: u64,
+    pub segment_max_bytes: u64,
+    /// `Durable` fsyncs every produce confirmation; `Mapped` confirms from
+    /// kernel page cache and msyncs in the background (power loss loses the
+    /// window since the last sync).
+    pub persistence_mode: xkafka_storage::PersistenceMode,
+    /// `Mapped` mode: how often the background task msyncs dirty segments.
+    pub msync_interval_ms: u64,
+    /// Low-latency path: produce appends inline (no coalescing window or
+    /// worker hop) and fetch spins briefly before parking. Implies `Mapped`
+    /// persistence; trades batching efficiency for per-request latency.
+    pub low_latency: bool,
+    pub listener: Option<TcpListener>,
+}
+
+impl BrokerConfig {
+    pub fn new(node_id: i32, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            node_id,
+            advertised_host: "127.0.0.1".into(),
+            bind_host: "127.0.0.1".into(),
+            listen_port: 0,
+            dir: dir.into(),
+            voters: Vec::new(),
+            cluster_id: None,
+            election_ticks: 10,
+            tick_ms: 50,
+            rebalance_delay_ms: 40,
+            allow_auto_topic_creation: true,
+            min_insync_replicas: 1,
+            isr_timeout_ticks: 40,
+            replica_lag_timeout_ms: 10_000,
+            replica_lag_max_records: u64::MAX,
+            io_slots: DEFAULT_IO_SLOTS,
+            offsets_topic_partitions: 8,
+            snapshot_interval: 1000,
+            metrics_port: None,
+            segment_max_bytes: 1024 * 1024 * 1024,
+            persistence_mode: xkafka_storage::PersistenceMode::Durable,
+            msync_interval_ms: 20,
+            low_latency: false,
+            listener: None,
+        }
+    }
+}
+
+pub struct Broker {
+    port: u16,
+    node: Arc<Mutex<Node>>,
+    io: Arc<DataPlane>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl Broker {
+    pub async fn start(mut config: BrokerConfig) -> Result<Self, BrokerError> {
+        let listener = match config.listener.take() {
+            Some(listener) => listener,
+            None => TcpListener::bind((config.bind_host.as_str(), config.listen_port))
+                .await
+                .map_err(|e| BrokerError(e.to_string()))?,
+        };
+        let port = listener.local_addr().map_err(|e| BrokerError(e.to_string()))?.port();
+        if config.low_latency && config.persistence_mode != xkafka_storage::PersistenceMode::Mapped {
+            eprintln!("xkafka low-latency mode implies mapped persistence; enabling it");
+            config.persistence_mode = xkafka_storage::PersistenceMode::Mapped;
+        }
+        let opened = Node::open(&config, i32::from(port))?;
+        eprintln!("xkafka-broker {}", opened.status_line());
+        let io = DataPlane::new(config.node_id, opened.data_routes.clone(), opened.halt_signal.clone(), config.low_latency, config.io_slots);
+        let node = Arc::new(Mutex::new(opened));
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let inflight = Arc::new(Mutex::new(BTreeSet::new()));
+        let broker = Self {
+            port,
+            node: node.clone(),
+            io: io.clone(),
+            stop: stop.clone(),
+            notify: notify.clone(),
+            tasks: tasks.clone(),
+        };
+        let accept_node = node.clone();
+        if let Some(metrics_port) = config.metrics_port {
+            // A one-file Prometheus endpoint: HTTP/1.1 GET /metrics serving the
+            // node's state snapshot. Anything else gets a bare 404.
+            let metrics_node = node.clone();
+            tasks.lock().await.push(tokio::spawn(async move {
+                let listener = match tokio::net::TcpListener::bind(("127.0.0.1", metrics_port)).await {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        eprintln!("xkafka-broker metrics bind failed on {metrics_port}: {error}");
+                        return;
+                    }
+                };
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let node = metrics_node.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut request = [0u8; 1024];
+                        let read = match tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            stream.read(&mut request),
+                        )
+                        .await
+                        {
+                            Ok(Ok(read)) => read,
+                            _ => return,
+                        };
+                        let head = String::from_utf8_lossy(&request[..read]);
+                        let first_line = head.lines().next().unwrap_or_default();
+                        let (status, body, content_type) = if first_line.starts_with("GET /metrics") {
+                            let text = node.lock().await.metrics_text();
+                            ("200 OK", text, "text/plain; version=0.0.4")
+                        } else {
+                            ("404 Not Found", String::new(), "text/plain")
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            }));
+        }
+        let accept_stop = stop.clone();
+        let accept_notify = notify.clone();
+        let accept_tasks = tasks.clone();
+        let accept_inflight = inflight.clone();
+        let tick_ms = config.tick_ms.max(10);
+        tasks.lock().await.push(tokio::spawn(async move {
+            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight).await;
+        }));
+        let replica_node=node.clone();let replica_io=broker.io.clone();let replica_stop=stop.clone();
+        let replica_conns=Arc::new(ReplicaConnections::new());
+        tasks.lock().await.push(tokio::spawn(async move {
+            replication_loop(replica_node,replica_io,replica_stop,replica_conns,tick_ms).await;
+        }));
+        if config.persistence_mode == xkafka_storage::PersistenceMode::Mapped {
+            let msync_node = node.clone();
+            let msync_stop = stop.clone();
+            let interval = Duration::from_millis(config.msync_interval_ms.max(1));
+            tasks.lock().await.push(tokio::spawn(async move {
+                while !msync_stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(interval).await;
+                    msync_node.lock().await.sync_mapped();
+                }
+            }));
+        }
+        let txn_node=node.clone();let txn_stop=stop.clone();
+        tasks.lock().await.push(tokio::spawn(async move {txn_recovery_loop(txn_node,txn_stop,tick_ms).await;}));
+        let isr_io=broker.io.clone();let isr_stop=stop.clone();
+        tasks.lock().await.push(tokio::spawn(async move {isr_watch_loop(isr_io,isr_stop).await;}));
+        let report_node=node.clone();let report_stop=stop.clone();
+        tasks.lock().await.push(tokio::spawn(async move {isr_report_loop(report_node,report_stop,tick_ms).await;}));
+        let tick_node = node.clone();
+        let tick_stop = stop.clone();
+        let tick_notify = notify;
+        let tick_inflight = inflight;
+        tasks.lock().await.push(tokio::spawn(async move {
+            tick_loop(tick_node, tick_stop, tick_notify, tick_inflight, tick_ms).await;
+        }));
+        Ok(broker)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Test hook: stop this broker's follower replication for a partition while
+    /// the process — and its Raft heartbeats — stay alive. This is the "stalled
+    /// replica" failure the Raft-heartbeat path cannot see and only the leader's
+    /// progress-based ISR shrink reacts to. Pairs with
+    /// [`Broker::resume_replication`].
+    #[doc(hidden)]
+    pub async fn stop_replication(&self, topic: &str, partition: i32) {
+        self.node
+            .lock()
+            .await
+            .replication_stopped
+            .insert((topic.to_string(), partition));
+    }
+
+    /// Test hook: undo [`Broker::stop_replication`]; the follower resumes
+    /// draining on its next tick and rejoins the ISR once it catches up.
+    #[doc(hidden)]
+    pub async fn resume_replication(&self, topic: &str, partition: i32) {
+        self.node
+            .lock()
+            .await
+            .replication_stopped
+            .remove(&(topic.to_string(), partition));
+    }
+
+    pub async fn shutdown(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        let handles: Vec<_> = self.tasks.lock().await.drain(..).collect();
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        self.io.shutdown().await;
+        let mut node = self.node.lock().await;
+        node.flush();
+        node.release_dir_lock();
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    node: Arc<Mutex<Node>>,
+    io: Arc<DataPlane>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    inflight: Arc<Mutex<BTreeSet<i32>>>,
+) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::select! {
+            _ = notify.notified() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { break };
+                let node = node.clone();
+                let io = io.clone();
+                let stop = stop.clone();
+                let notify = notify.clone();
+                let inflight = inflight.clone();
+                let handle = tokio::spawn(async move {
+                    let _ = serve(stream, node, io, stop, notify, inflight).await;
+                });
+                tasks.lock().await.push(handle);
+            }
+        }
+    }
+}
+
+async fn tick_loop(
+    node: Arc<Mutex<Node>>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    inflight: Arc<Mutex<BTreeSet<i32>>>,
+    tick_ms: u64,
+) {
+    loop {
+        tokio::select! {
+            _ = notify.notified() => break,
+            _ = tokio::time::sleep(Duration::from_millis(tick_ms)) => {}
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        {
+            let mut guard = node.lock().await;
+            guard.tick(now_ms());
+        }
+        pump(&node, &inflight).await;
+    }
+}
+
+/// Replication drain tasks spawned per tick. A busy partition keeps its task
+/// in flight, so this cap must rotate across partitions (see the plan
+/// rotation in `replication_loop`) or wide topics starve their tail.
+const MAX_INFLIGHT_DRAINS: usize = 64;
+
+async fn replication_loop(
+    node: Arc<Mutex<Node>>,
+    io: Arc<DataPlane>,
+    stop: Arc<AtomicBool>,
+    conns: Arc<ReplicaConnections>,
+    tick_ms: u64,
+) {
+    let mut jobs=tokio::task::JoinSet::new();
+    let mut inflight=BTreeSet::new();
+    let mut rotation=0usize;
+    let mut tick=tokio::time::interval(Duration::from_millis(tick_ms));
+    loop {
+        if stop.load(Ordering::Acquire) || io.halted() {break;}
+        tokio::select! {
+            _=tick.tick()=> {
+                let plan=node.lock().await.replica_plan();
+                let planned:BTreeSet<(String,i32)>=plan.iter().map(|fetch|(fetch.topic.clone(),fetch.partition)).collect();
+                conns.retain(&planned);
+                // Fair rotation: the plan comes out in partition order, so a
+                // fixed spawn window would starve the tail partitions whenever
+                // the first `MAX_INFLIGHT_DRAINS` are busy. Rotate the window
+                // every tick so every partition drains at least every
+                // `ceil(followers / MAX_INFLIGHT_DRAINS)` ticks.
+                let start=rotation % plan.len().max(1);
+                let plan:Vec<ReplicaFetch>=plan[start..].iter().chain(plan[..start].iter()).cloned().collect();
+                rotation=rotation.wrapping_add(MAX_INFLIGHT_DRAINS);
+                for fetch in plan {
+                    let key=(fetch.topic.clone(),fetch.partition);
+                    if jobs.len()>=MAX_INFLIGHT_DRAINS {break;}
+                    if !inflight.insert(key.clone()) {continue;}
+                    let io=io.clone();
+                    let conns=conns.clone();
+                    jobs.spawn(async move {
+                        // Drain: whenever a fetch advanced the log, fetch again right
+                        // away. The follow-up both pulls the next batch and reports the
+                        // new offset to the leader, so acks=all waits an apply plus a
+                        // round trip instead of an apply plus a full tick.
+                        let mut fetch=fetch;
+                        let mut pending=0usize;
+                        let mut retries=0usize;
+                        loop {
+                            let body=match tokio::time::timeout(Duration::from_secs(1),replica_fetch(&conns,&fetch)).await {
+                                Ok(Some(body))=>{retries=0;body}
+                                // A failed fetch must not turn into a connect
+                                // storm: many partitions failing at once would
+                                // exit their tasks and re-plan next tick,
+                                // multiplying connection attempts until the
+                                // ephemeral port range is gone. Back off inside
+                                // the task instead.
+                                _=>{
+                                    retries+=1;
+                                    if retries>25 {io.flush_replica(&fetch.topic,fetch.partition);break;}
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    continue;
+                                }
+                            };
+                            match &body {
+                                ReplicaBody::Records { raw, .. } => pending += raw.len(),
+                                // A divergence truncates: treat it as a flush boundary.
+                                ReplicaBody::Diverged { .. } => pending += REPLICA_FLUSH_BYTES,
+                            }
+                            io.apply_replica(fetch.clone(),body).await;
+                            if pending>=REPLICA_FLUSH_BYTES {
+                                io.flush_replica(&fetch.topic,fetch.partition);
+                                pending=0;
+                            }
+                            match io.replica_offset(&fetch.topic,fetch.partition) {
+                                Some(offset) if offset!=fetch.offset=>fetch.offset=offset,
+                                _=>
+                                    // Caught up with the leader: sync the buffered prefix
+                                    // and go back to tick cadence.
+                                    {io.flush_replica(&fetch.topic,fetch.partition);break;}
+                            }
+                        }
+                        key
+                    });
+                }
+            }
+            done=jobs.join_next(), if !jobs.is_empty()=> {
+                if let Some(Ok(key))=done {inflight.remove(&key);}
+            }
+        }
+    }
+    jobs.abort_all();
+    while jobs.join_next().await.is_some() {}
+}
+
+/// Resume transactions whose commit/abort decision reached disk but whose
+/// markers did not. Runs forever; a transaction stays pending until markers and
+/// offsets are applied, so a crash or a remote failure is retried, not redone
+/// with a different outcome.
+async fn txn_recovery_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms: u64) {
+    // Decisions are rare and only pending after a failure, so this loop is idle
+    // in steady state and deliberately slower than the Raft tick.
+    let mut tick = tokio::time::interval(Duration::from_millis(tick_ms.max(500)));
+    let mut last_log: Option<tokio::time::Instant> = None;
+    loop {
+        tick.tick().await;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let jobs = {
+            let mut guard = node.lock().await;
+            if guard.is_halted() {
+                break;
+            }
+            guard.pending_end_jobs()
+        };
+        for job in jobs {
+            let mut failed = false;
+            for marker in &job.targets {
+                if let Err(error) = send_marker(marker).await {
+                    let due = last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+                    if due {
+                        eprintln!(
+                            "xkafka-broker pending marker retry failed id={} topic={} partition={} addr={} error={error}",
+                            job.transactional_id, marker.topic, marker.partition, marker.addr
+                        );
+                        last_log = Some(tokio::time::Instant::now());
+                    }
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                node.lock().await.finish_end(&job.transactional_id, &job.plan);
+            }
+        }
+    }
+}
+
+/// Publishes offsets that become committed when the in-sync set shrinks. Without
+/// this, an ISR change would only take effect on the next write.
+async fn isr_watch_loop(io: Arc<DataPlane>, stop: Arc<AtomicBool>) {
+    let mut changes = io.subscribe_routes();
+    while changes.changed().await.is_ok() {
+        if stop.load(Ordering::Acquire) || io.halted() {
+            break;
+        }
+        io.refresh_high_watermarks();
+    }
+}
+
+/// Delivers partition-leader ISR reports to the controller so a replica that
+/// caught up can rejoin the in-sync set.
+async fn isr_report_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms: u64) {
+    let mut tick = tokio::time::interval(Duration::from_millis(tick_ms.max(100)));
+    let mut last_log: Option<tokio::time::Instant> = None;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        tick.tick().await;
+        let job = {
+            let mut guard = node.lock().await;
+            if guard.is_halted() {
+                break;
+            }
+            let reports = guard.isr_reports(now_ms());
+            if reports.is_empty() {
+                None
+            } else {
+                guard.controller_endpoint().map(|addr| (addr, reports))
+            }
+        };
+        let Some((addr, reports)) = job else {
+            continue;
+        };
+        for report in reports {
+            if let Err(error) = send_isr_report(&addr, &report).await {
+                let due = last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+                if due {
+                    eprintln!(
+                        "xkafka-broker isr report failed topic={} partition={} addr={} error={error}",
+                        report.topic, report.partition, addr
+                    );
+                    last_log = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+    }
+}
+
+async fn pump(node: &Arc<Mutex<Node>>, inflight: &Arc<Mutex<BTreeSet<i32>>>) {
+    let outbound = {
+        let mut guard = node.lock().await;
+        let outbound = guard.take_outbound();
+        let mut ready = Vec::new();
+        let mut busy = inflight.lock().await;
+        for (peer, message) in outbound {
+            if busy.contains(&peer) {
+                continue;
+            }
+            let Some((host, port)) = guard.peer(peer) else { continue };
+            busy.insert(peer);
+            ready.push((peer, format!("{host}:{port}"), message));
+        }
+        ready
+    };
+    for (peer, addr, message) in outbound {
+        let node = node.clone();
+        let inflight = inflight.clone();
+        tokio::spawn(async move {
+            let result = raft_rpc(&addr, &message).await;
+            inflight.lock().await.remove(&peer);
+            match result {
+                Ok(response) => {
+                    node.lock().await.on_raft_response(response);
+                }
+                Err(_) => {}
+            }
+        });
+    }
+}
+
+async fn serve(
+    mut stream: TcpStream,
+    node: Arc<Mutex<Node>>,
+    io: Arc<DataPlane>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    inflight: Arc<Mutex<BTreeSet<i32>>>,
+) -> Result<(), BrokerError> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let frame = tokio::select! {
+            _ = notify.notified() => break,
+            frame = read_frame(&mut stream) => frame,
+        };
+        let Ok(frame) = frame else { break };
+        let Ok((header, consumed)) = decode_request_header(&frame) else {
+            eprintln!("xkafka-broker closing connection: bad request header");
+            break;
+        };
+        if !version_ok(header.api_key, header.api_version) && header.api_key != API_VERSIONS {
+            eprintln!(
+                "xkafka-broker closing connection api={} version={}",
+                header.api_key, header.api_version
+            );
+            break;
+        }
+        let body = &frame[consumed..];
+        if io.halted() { break; }
+        if header.api_key == PRODUCE && header.api_version == V_PRODUCE {
+            let Ok(req) = decode_produce_request(body) else { break; };
+            if DataPlane::handles(&req) {
+                let response = io.produce(&req).await;
+                if io.halted() { break; }
+                if req.acks != 0 && write_response(&mut stream, header.api_key, header.api_version,
+                    header.correlation_id, &xkafka_protocol::encode_produce_response(&response)).await.is_err() { break; }
+                continue;
+            }
+        }
+        if header.api_key == FETCH && header.api_version == V_FETCH {
+            let Ok(req) = decode_fetch_request(body) else { break };
+            if !write_fetch(&mut stream, &io, &header, &req, &stop).await {
+                break;
+            }
+            continue;
+        }
+        let action = {
+            let mut guard = node.lock().await;
+            dispatch(&mut guard, header.api_key, header.api_version, body)
+        };
+        pump(&node, &inflight).await;
+        match action {
+            Action::Close => {
+                eprintln!("xkafka-broker dispatch close api={} version={}", header.api_key, header.api_version);
+                break;
+            }
+            Action::Silent => {}
+            Action::Respond(bytes) => {
+                if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &bytes).await.is_err() {
+                    break;
+                }
+            }
+            Action::Later(rx) => {
+                let body = match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                    Ok(Ok(body)) => body,
+                    _ => break,
+                };
+                if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &body).await.is_err() {
+                    break;
+                }
+            }
+            Action::Markers(job) => {
+                let mut failed = false;
+                for marker in &job.targets {
+                    if let Err(error) = send_marker(marker).await {
+                        eprintln!(
+                            "xkafka-broker remote marker failed id={} topic={} partition={} addr={} error={error}",
+                            job.transactional_id, marker.topic, marker.partition, marker.addr
+                        );
+                        failed = true;
+                        break;
+                    }
+                }
+                let body = if failed {
+                    encode_simple_error(&SimpleErrorResponse {
+                        throttle_ms: 0,
+                        error_code: INVALID_REQUEST,
+                    })
+                } else {
+                    node.lock().await.finish_end(&job.transactional_id, &job.plan)
+                };
+                if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &body).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_fetch(
+    stream: &mut TcpStream,
+    io: &Arc<DataPlane>,
+    header: &RequestHeader,
+    req: &FetchRequest,
+    stop: &AtomicBool,
+) -> bool {
+    if io.halted() || stop.load(Ordering::SeqCst) { return false; }
+    let body = io.fetch_wait(req).await;
+    if io.halted() || stop.load(Ordering::SeqCst) { return false; }
+    write_response(stream, header.api_key, header.api_version, header.correlation_id, &body)
+        .await
+        .is_ok()
+}
+
+fn dispatch(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Action {
+    if node.is_halted() {
+        return Action::Close;
+    }
+    let action = dispatch_running(node, api, version, body);
+    if node.is_halted() { Action::Close } else { action }
+}
+
+fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Action {
+    match api {
+        API_VERSIONS => {
+            let response_version = if version <= 0 { 0 } else { version.min(V_API_VERSIONS) };
+            if decode_api_versions_request(version.min(V_API_VERSIONS).max(0), body).is_err() && version <= V_API_VERSIONS {
+                return Action::Close;
+            }
+            match encode_api_versions_response(response_version, &broker_api_versions()) {
+                Ok(bytes) => Action::Respond(bytes),
+                Err(_) => Action::Close,
+            }
+        }
+        PRODUCE if version == V_PRODUCE => match decode_produce_request(body) {
+            Ok(req) => node.produce(&req),
+            Err(error) => {
+                eprintln!(
+                    "xkafka-broker produce decode {error} len={}",
+                    body.len()
+                );
+                Action::Close
+            }
+        },
+        LIST_OFFSETS if version == V_LIST_OFFSETS => match decode_list_offsets_request(body) {
+            Ok(req) => Action::Respond(node.list_offsets(&req)),
+            Err(_) => Action::Close,
+        },
+        METADATA if version == V_METADATA => match decode_metadata_request(body) {
+            Ok(req) => Action::Respond(node.metadata(&req)),
+            Err(_) => Action::Close,
+        },
+        OFFSET_COMMIT if version == V_OFFSET_COMMIT => match decode_offset_commit_request(body) {
+            Ok(req) => node.offset_commit(&req, now_ms()),
+            Err(_) => Action::Close,
+        },
+        OFFSET_FETCH if version == V_OFFSET_FETCH => match decode_offset_fetch_request(body) {
+            Ok(req) => Action::Respond(node.offset_fetch(&req)),
+            Err(_) => Action::Close,
+        },
+        FIND_COORDINATOR if version == V_FIND_COORDINATOR => match decode_find_coordinator_request(body) {
+            Ok(req) => Action::Respond(node.find_coordinator(&req)),
+            Err(_) => Action::Close,
+        },
+        JOIN_GROUP if version == V_JOIN_GROUP => match decode_join_group_request(body) {
+            Ok(req) => node.join(&req, now_ms()),
+            Err(_) => Action::Close,
+        },
+        HEARTBEAT if version == V_HEARTBEAT => match decode_heartbeat_request(body) {
+            Ok(req) => Action::Respond(node.heartbeat(&req, now_ms())),
+            Err(_) => Action::Close,
+        },
+        LEAVE_GROUP if version == V_LEAVE_GROUP => match decode_leave_group_request(body) {
+            Ok(req) => Action::Respond(node.leave(&req, now_ms())),
+            Err(_) => Action::Close,
+        },
+        SYNC_GROUP if version == V_SYNC_GROUP => match decode_sync_group_request(body) {
+            Ok(req) => node.sync(&req, now_ms()),
+            Err(_) => Action::Close,
+        },
+        DESCRIBE_GROUPS if version == V_DESCRIBE_GROUPS => match decode_describe_groups_request(body) {
+            Ok(groups) => Action::Respond(node.describe_groups(&groups)),
+            Err(_) => Action::Close,
+        },
+        LIST_GROUPS if version == V_LIST_GROUPS => Action::Respond(node.list_groups()),
+        CREATE_TOPICS if version == V_CREATE_TOPICS => match decode_create_topics_request(body) {
+            Ok(req) => node.create_topics(&req),
+            Err(_) => Action::Close,
+        },
+        DELETE_TOPICS if version == V_DELETE_TOPICS => match decode_delete_topics_request(body) {
+            Ok(req) => Action::Respond(node.delete_topics(&req)),
+            Err(_) => Action::Close,
+        },
+        DESCRIBE_CONFIGS if version == V_DESCRIBE_CONFIGS => {
+            match decode_describe_configs_request(body) {
+                Ok(resource) => Action::Respond(node.describe_configs(&resource)),
+                Err(_) => Action::Close,
+            }
+        }
+        CREATE_PARTITIONS if version == V_CREATE_PARTITIONS => {
+            match decode_create_partitions_request(body) {
+                Ok(req) => Action::Respond(node.create_partitions(&req)),
+                Err(_) => Action::Close,
+            }
+        }
+        ALTER_CONFIGS if version == V_ALTER_CONFIGS => match decode_alter_configs_request(body) {
+            Ok(req) => Action::Respond(node.alter_configs(&req)),
+            Err(_) => Action::Close,
+        },
+        INIT_PRODUCER_ID if version == V_INIT_PRODUCER_ID => match decode_init_producer_id_request(body) {
+            Ok(req) => Action::Respond(node.init_producer(&req)),
+            Err(_) => Action::Close,
+        },
+        ADD_PARTITIONS_TO_TXN if version == V_ADD_PARTITIONS_TO_TXN => match decode_add_partitions_request(body) {
+            Ok(req) => Action::Respond(node.add_partitions(&req)),
+            Err(_) => Action::Close,
+        },
+        ADD_OFFSETS_TO_TXN if version == V_ADD_OFFSETS_TO_TXN => match decode_add_offsets_request(body) {
+            Ok(req) => Action::Respond(node.add_offsets(&req.transactional_id, req.producer_id, req.producer_epoch, &req.group_id)),
+            Err(_) => Action::Close,
+        },
+        END_TXN if version == V_END_TXN => match decode_end_txn_request(body) {
+            Ok(req) => node.end_txn(&req),
+            Err(_) => Action::Close,
+        },
+        TXN_OFFSET_COMMIT if version == V_TXN_OFFSET_COMMIT => match decode_txn_offset_commit_request(body) {
+            Ok(req) => Action::Respond(node.txn_offset_commit(&req)),
+            Err(_) => Action::Close,
+        },
+        RAFT if version == V_RAFT => match decode_raft_message(body) {
+            Ok(message) => Action::Respond(encode_raft_response(&node.on_raft_request(message))),
+            Err(_) => Action::Close,
+        },
+        ISR_REPORT if version == V_ISR_REPORT => match decode_isr_report(body) {
+            Ok(report) => Action::Respond(encode_isr_report_response(node.on_isr_report(report))),
+            Err(_) => Action::Close,
+        },
+        _ => Action::Close,
+    }
+}
+
+fn version_ok(api: i16, version: i16) -> bool {
+    supported_apis().into_iter().any(|(key, min, max)| key == api && version >= min && version <= max)
+}
+
+async fn write_response(stream: &mut TcpStream, api: i16, version: i16, correlation: i32, body: &[u8]) -> Result<(), BrokerError> {
+    let version = if api == API_VERSIONS { version.min(V_API_VERSIONS).max(0) } else { version };
+    let framed = encode_response(api, version, correlation, body);
+    stream.write_all(&framed).await.map_err(|e| BrokerError(e.to_string()))
+}
+
+async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, BrokerError> {
+    let mut size_buf = [0u8; 4];
+    stream.read_exact(&mut size_buf).await.map_err(|e| BrokerError(e.to_string()))?;
+    let size = i32::from_be_bytes(size_buf);
+    if !(0..=MAX_FRAME).contains(&size) {
+        return Err(BrokerError(format!("frame {size}")));
+    }
+    let mut buf = vec![0u8; size as usize];
+    stream.read_exact(&mut buf).await.map_err(|e| BrokerError(e.to_string()))?;
+    Ok(buf)
+}
+
+async fn raft_rpc(addr: &str, message: &RaftMessage) -> Result<xkafka_protocol::RaftResponse, BrokerError> {
+    let mut stream = tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+        .await
+        .map_err(|_| BrokerError("raft connect timeout".into()))?
+        .map_err(|e| BrokerError(e.to_string()))?;
+    let header = encode_request_header(&RequestHeader {
+        api_key: RAFT,
+        api_version: V_RAFT,
+        correlation_id: 1,
+        client_id: Some("xkafka-raft".into()),
+    });
+    let mut payload = header;
+    payload.extend_from_slice(&encode_raft_message(message));
+    stream.write_all(&frame(&payload)).await.map_err(|e| BrokerError(e.to_string()))?;
+    let response = read_frame(&mut stream).await?;
+    let (_correlation, body) = xkafka_protocol::decode_response_body(RAFT, V_RAFT, &response).map_err(|e| BrokerError(e.to_string()))?;
+    decode_raft_response(body).map_err(|e| BrokerError(e.to_string()))
+}
+
+async fn send_isr_report(addr: &str, report: &IsrReport) -> Result<(), BrokerError> {
+    let mut stream = tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+        .await
+        .map_err(|_| BrokerError("isr report connect timeout".into()))?
+        .map_err(|e| BrokerError(e.to_string()))?;
+    let header = encode_request_header(&RequestHeader {
+        api_key: ISR_REPORT,
+        api_version: V_ISR_REPORT,
+        correlation_id: 1,
+        client_id: Some("xkafka-isr".into()),
+    });
+    let mut payload = header;
+    payload.extend_from_slice(&encode_isr_report(report));
+    stream.write_all(&frame(&payload)).await.map_err(|e| BrokerError(e.to_string()))?;
+    let response = read_frame(&mut stream).await?;
+    let (_correlation, body) =
+        xkafka_protocol::decode_response_body(ISR_REPORT, V_ISR_REPORT, &response).map_err(|e| BrokerError(e.to_string()))?;
+    let error = decode_isr_report_response(body).map_err(|e| BrokerError(e.to_string()))?;
+    if error == NONE {
+        Ok(())
+    } else {
+        Err(BrokerError(format!("isr report rejected with {error}")))
+    }
+}
+
+enum ReplicaBody {
+    Records { raw: Vec<u8>, leader_hw: i64 },
+    Diverged { leader_hw: i64 },
+}
+
+/// Replica-fetch connections kept across drain steps, keyed by partition.
+///
+/// The replication loop admits at most one drain job per `(topic, partition)`
+/// (`inflight`), so a cached stream is held by a single job at a time and needs
+/// no further coordination. Keying by partition rather than by address makes a
+/// leader move visible: the stored address stops matching the planned leader and
+/// the stream is dropped instead of being reused against the wrong node.
+///
+/// Reconnecting per fetch exhausted the ephemeral port range under continuous
+/// replication (16K TIME_WAIT on macOS, `connect` failing with `os error 49`).
+struct ReplicaConnections {
+    idle: std::sync::Mutex<HashMap<(String, i32), (String, TcpStream)>>,
+}
+
+impl ReplicaConnections {
+    fn new() -> Self {
+        Self {
+            idle: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn take(&self, fetch: &ReplicaFetch) -> Option<TcpStream> {
+        let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
+        match idle.remove(&(fetch.topic.clone(), fetch.partition)) {
+            Some((addr, stream)) if addr == fetch.addr => Some(stream),
+            _ => None,
+        }
+    }
+
+    fn put(&self, fetch: &ReplicaFetch, stream: TcpStream) {
+        let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
+        idle.insert(
+            (fetch.topic.clone(), fetch.partition),
+            (fetch.addr.clone(), stream),
+        );
+    }
+
+    /// Drops pooled streams for partitions no longer in the drain plan: topics
+    /// that were deleted, partitions that moved their leader here, or drains
+    /// halted by a divergence. Keeps the pool bounded by the live follower set
+    /// instead of growing monotonically.
+    fn retain(&self, keep: &BTreeSet<(String, i32)>) {
+        let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
+        idle.retain(|key, _| keep.contains(key));
+    }
+}
+
+async fn replica_fetch(conns: &ReplicaConnections, fetch: &ReplicaFetch) -> Option<ReplicaBody> {
+    let (mut stream, mut reused) = match conns.take(fetch) {
+        Some(stream) => (stream, true),
+        None => (connect_replica(fetch).await?, false),
+    };
+    loop {
+        match fetch_once(&mut stream, fetch).await {
+            Ok(body) => {
+                conns.put(fetch, stream);
+                return Some(body);
+            }
+            Err(error) => {
+                // A pooled stream may have been closed by a restarted leader; one
+                // fresh-connect retry costs a single failed round trip instead of
+                // a skipped drain step (and a 500ms stall on the dead socket).
+                if reused {
+                    reused = false;
+                    if let Some(fresh) = connect_replica(fetch).await {
+                        stream = fresh;
+                        continue;
+                    }
+                    return None;
+                }
+                eprintln!(
+                    "xkafka-broker replica fetch failed topic={} partition={} addr={} error={error}",
+                    fetch.topic, fetch.partition, fetch.addr
+                );
+                return None;
+            }
+        }
+    }
+}
+
+async fn connect_replica(fetch: &ReplicaFetch) -> Option<TcpStream> {
+    match tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&fetch.addr)).await {
+        Ok(Ok(stream)) => Some(stream),
+        Ok(Err(error)) => {
+            eprintln!(
+                "xkafka-broker replica fetch failed topic={} partition={} addr={} error={error}",
+                fetch.topic, fetch.partition, fetch.addr
+            );
+            None
+        }
+        Err(_) => {
+            eprintln!(
+                "xkafka-broker replica fetch failed topic={} partition={} addr={} error=connect timeout",
+                fetch.topic, fetch.partition, fetch.addr
+            );
+            None
+        }
+    }
+}
+
+/// One fetch round trip on an established stream. An `Err` means the stream
+/// cannot be pooled again; `Ok` (including a divergence) leaves it usable.
+async fn fetch_once(stream: &mut TcpStream, fetch: &ReplicaFetch) -> std::result::Result<ReplicaBody, String> {
+    let request = FetchRequest {
+        replica_id: fetch.follower_id,
+        max_wait_ms: 50,
+        min_bytes: 1,
+        max_bytes: 4 * 1024 * 1024,
+        isolation_level: 0,
+        session_id: 0,
+        session_epoch: -1,
+        topics: vec![FetchTopic {
+            name: fetch.topic.clone(),
+            partitions: vec![FetchPartition {
+                partition: fetch.partition,
+                current_leader_epoch: fetch.leader_epoch,
+                fetch_offset: fetch.offset,
+                last_fetched_epoch: -1,
+                log_start_offset: 0,
+                partition_max_bytes: 4 * 1024 * 1024,
+            }],
+        }],
+        rack_id: String::new(),
+    };
+    let header = encode_request_header(&RequestHeader {
+        api_key: FETCH,
+        api_version: V_FETCH,
+        correlation_id: 1,
+        client_id: Some("xkafka-replica".into()),
+    });
+    let mut payload = header;
+    payload.extend_from_slice(&encode_fetch_request(&request));
+    // The timeout must live inside the attempt: the drain loop's outer timeout
+    // drops this future without unwinding, and a stream left mid-request cannot
+    // be pooled again (writes into a closed peer buffer "succeed"; the read
+    // hangs).
+    let io_result = tokio::time::timeout(Duration::from_millis(500), async {
+        stream
+            .write_all(&frame(&payload))
+            .await
+            .map_err(|error| error.to_string())?;
+        read_frame(&mut *stream)
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    let response = match io_result {
+        Ok(result) => result?,
+        Err(_) => return Err("timeout".into()),
+    };
+    let (_correlation, body) = xkafka_protocol::decode_response_body(FETCH, V_FETCH, &response)
+        .map_err(|_| "bad response".to_string())?;
+    let decoded = xkafka_protocol::decode_fetch_response(body)
+        .map_err(|_| "bad response".to_string())?;
+    let partition = decoded
+        .topics
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .ok_or_else(|| "empty response".to_string())?;
+    if partition.error_code == OFFSET_OUT_OF_RANGE {
+        return Ok(ReplicaBody::Diverged {
+            leader_hw: partition.high_watermark,
+        });
+    }
+    if partition.error_code != 0 {
+        return Err(format!("error_code={}", partition.error_code));
+    }
+    Ok(ReplicaBody::Records {
+        raw: partition.records.clone().unwrap_or_default(),
+        leader_hw: partition.high_watermark,
+    })
+}
+
+async fn send_marker(marker: &crate::node::RemoteMarker) -> Result<(), BrokerError> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(&marker.addr))
+        .await
+        .map_err(|_| BrokerError(format!("marker connect timeout {}", marker.addr)))?
+        .map_err(|error| BrokerError(error.to_string()))?;
+    let body = encode_produce_request(&ProduceRequest {
+        transactional_id: None,
+        acks: 1,
+        timeout_ms: 5_000,
+        topics: vec![ProduceTopic {
+            name: marker.topic.clone(),
+            partitions: vec![ProducePartition {
+                index: marker.partition,
+                records: Some(marker.records.clone()),
+            }],
+        }],
+    });
+    let header = encode_request_header(&RequestHeader {
+        api_key: PRODUCE,
+        api_version: V_PRODUCE,
+        correlation_id: 1,
+        client_id: Some("xkafka-txn".into()),
+    });
+    let mut payload = header;
+    payload.extend_from_slice(&body);
+    stream.write_all(&frame(&payload)).await.map_err(|error| BrokerError(error.to_string()))?;
+    let response = read_frame(&mut stream).await?;
+    let (_correlation, raw) = xkafka_protocol::decode_response_body(PRODUCE, V_PRODUCE, &response)
+        .map_err(|error| BrokerError(error.to_string()))?;
+    let decoded = decode_produce_response(raw).map_err(|error| BrokerError(error.to_string()))?;
+    let error_code = decoded
+        .topics
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .map(|partition| partition.error_code)
+        .unwrap_or(INVALID_REQUEST);
+    if error_code != NONE {
+        return Err(BrokerError(format!("marker produce error {error_code}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xkafka_protocol::{BEGIN_QUORUM_EPOCH, END_QUORUM_EPOCH, VOTE};
+
+    #[tokio::test]
+    async fn unsupported_quorum_apis_close() {
+        let dir = std::env::temp_dir().join(format!("xkafka-vote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let broker = Broker::start(BrokerConfig::new(1, &dir)).await.expect("start");
+        for api in [VOTE, BEGIN_QUORUM_EPOCH, END_QUORUM_EPOCH] {
+            let mut stream = TcpStream::connect(("127.0.0.1", broker.port())).await.expect("connect");
+            let header = encode_request_header(&RequestHeader {
+                api_key: api,
+                api_version: 0,
+                correlation_id: 1,
+                client_id: Some("x".into()),
+            });
+            stream.write_all(&frame(&header)).await.expect("write");
+            let mut buf = [0u8; 8];
+            let read = stream.read(&mut buf).await;
+            assert!(
+                matches!(read, Ok(0) | Err(_)),
+                "api {api} stayed open: {read:?} bytes {buf:?}"
+            );
+        }
+        broker.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_produce_bypasses_node_mutex() {
+        let dir = std::env::temp_dir().join(format!("xkafka-node-independent-{}", uuid::Uuid::new_v4()));
+        let broker = Broker::start(BrokerConfig::new(1, &dir)).await.unwrap();
+        let mut client = xkafka_client::Client::connect(&format!("127.0.0.1:{}", broker.port())).await.unwrap();
+        client.create_topic("topic", 1, 1).await.unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", broker.port())).await.unwrap();
+        let mut payload = encode_request_header(&RequestHeader { api_key: PRODUCE, api_version: V_PRODUCE,
+            correlation_id: 1, client_id: Some("isolation-test".into()) });
+        let raw = xkafka_protocol::encode_batch(&xkafka_protocol::RecordBatch::new(vec![xkafka_protocol::Record {
+            timestamp_delta: 0, offset_delta: 0, key: None, value: Some(b"x".to_vec()), headers: vec![] }])).unwrap();
+        payload.extend_from_slice(&encode_produce_request(&ProduceRequest { transactional_id: None, acks: 1, timeout_ms: 1000,
+            topics: vec![ProduceTopic { name: "topic".into(), partitions: vec![ProducePartition { index: 0, records: Some(raw) }] }] }));
+        let node = broker.node.lock().await;
+        stream.write_all(&frame(&payload)).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut stream)).await;
+        drop(node);
+        let response = response.expect("data request waited for global Node mutex").unwrap();
+        let (_, body) = xkafka_protocol::decode_response_body(PRODUCE, V_PRODUCE, &response).unwrap();
+        assert_eq!(decode_produce_response(body).unwrap().topics[0].partitions[0].error_code, NONE);
+        broker.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn replica_fetch_fixture(topic: &str, partition: i32, addr: &str) -> ReplicaFetch {
+        ReplicaFetch {
+            follower_id: 2,
+            leader_id: 1,
+            addr: addr.to_string(),
+            topic: topic.to_string(),
+            partition,
+            offset: 0,
+            leader_epoch: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_fetch_reuses_one_connection_for_consecutive_drains() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let leader = tokio::spawn(async move {
+            // Serve three fetches on a single accepted connection. A client that
+            // reconnected would sit in the accept backlog with nobody serving it
+            // and time out, so this asserts reuse rather than just responses.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..3 {
+                let request = read_frame(&mut stream).await.unwrap();
+                let (header, _) = xkafka_protocol::decode_request_header(&request).unwrap();
+                let body = xkafka_protocol::encode_fetch_response(&xkafka_protocol::FetchResponse {
+                    throttle_ms: 0,
+                    error_code: 0,
+                    session_id: 0,
+                    topics: vec![xkafka_protocol::FetchResponseTopic {
+                        name: "replica-reuse".into(),
+                        partitions: vec![xkafka_protocol::FetchResponsePartition {
+                            partition: 0,
+                            error_code: 0,
+                            high_watermark: 0,
+                            last_stable_offset: 0,
+                            log_start_offset: 0,
+                            aborted: Vec::new(),
+                            preferred_read_replica: -1,
+                            records: None,
+                        }],
+                    }],
+                });
+                // `encode_response` already includes the length prefix.
+                let response =
+                    xkafka_protocol::encode_response(FETCH, V_FETCH, header.correlation_id, &body);
+                stream.write_all(&response).await.unwrap();
+            }
+        });
+        let conns = ReplicaConnections::new();
+        let fetch = replica_fetch_fixture("replica-reuse", 0, &addr);
+        for round in 0..3 {
+            assert!(
+                replica_fetch(&conns, &fetch).await.is_some(),
+                "drain {round} must use the pooled connection"
+            );
+        }
+        leader.await.unwrap();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "consecutive drains must not open new replica connections"
+        );
+    }
+
+    #[tokio::test]
+    async fn replica_connection_is_dropped_when_the_leader_moves() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let placeholder_addr = listener.local_addr().unwrap().to_string();
+        let conns = ReplicaConnections::new();
+        let old = replica_fetch_fixture("moved", 3, &placeholder_addr);
+        let stream = TcpStream::connect(&placeholder_addr).await.unwrap();
+        conns.put(&old, stream);
+        assert!(
+            conns.take(&old).is_some(),
+            "the cached stream is handed out for the same leader"
+        );
+        let stream = TcpStream::connect(&placeholder_addr).await.unwrap();
+        conns.put(&old, stream);
+
+        let moved = replica_fetch_fixture("moved", 3, "127.0.0.1:1");
+        assert!(
+            conns.take(&moved).is_none(),
+            "a stream opened against the old leader must not serve a new one"
+        );
+        assert!(
+            conns.take(&old).is_none(),
+            "the stale stream is dropped instead of being resurrected for the old address"
+        );
+        drop(listener);
+    }
+
+    /// The drain plan is the source of truth for which follower connections are
+    /// worth keeping: a deleted topic, a partition whose leader moved here, or
+    /// a drain halted by divergence all leave the plan, and their pooled
+    /// streams must go with it instead of accumulating forever.
+    #[tokio::test]
+    async fn replica_pool_is_pruned_to_the_drain_plan() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = ReplicaConnections::new();
+        let kept = replica_fetch_fixture("live", 0, &addr);
+        let pruned = replica_fetch_fixture("deleted", 0, &addr);
+        let stream = TcpStream::connect(&addr).await.unwrap();
+        conns.put(&kept, stream);
+        let stream = TcpStream::connect(&addr).await.unwrap();
+        conns.put(&pruned, stream);
+
+        let mut plan = std::collections::BTreeSet::new();
+        plan.insert(("live".to_string(), 0));
+        conns.retain(&plan);
+
+        assert!(
+            conns.take(&kept).is_some(),
+            "a partition still in the plan keeps its pooled stream"
+        );
+        assert!(
+            conns.take(&pruned).is_none(),
+            "a partition that left the plan loses its pooled stream"
+        );
+        drop(listener);
+    }
+}

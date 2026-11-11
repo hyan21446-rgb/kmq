@@ -1,0 +1,10 @@
+[package]
+name = "xkafka-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crc32c = "0.6"
+uuid = { version = "1", features = ["v4"] }

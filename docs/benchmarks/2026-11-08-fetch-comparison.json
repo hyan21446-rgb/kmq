@@ -1,0 +1,57 @@
+{
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "machine": "arm64",
+  "samples_per_run": 100,
+  "rounds": 3,
+  "metric": "fetch_from_produce_start_ms",
+  "results": [
+    {
+      "round": 1,
+      "mode": "polling",
+      "p50": 14.419,
+      "p95": 15.877,
+      "p99": 17.534,
+      "max": 18.166
+    },
+    {
+      "round": 1,
+      "mode": "event",
+      "p50": 11.62,
+      "p95": 12.806,
+      "p99": 13.469,
+      "max": 13.51
+    },
+    {
+      "round": 2,
+      "mode": "event",
+      "p50": 11.818,
+      "p95": 13.211,
+      "p99": 14.36,
+      "max": 14.752
+    },
+    {
+      "round": 2,
+      "mode": "polling",
+      "p50": 14.377,
+      "p95": 16.15,
+      "p99": 17.486,
+      "max": 17.848
+    },
+    {
+      "round": 3,
+      "mode": "polling",
+      "p50": 14.725,
+      "p95": 16.158,
+      "p99": 17.708,
+      "max": 18.339
+    },
+    {
+      "round": 3,
+      "mode": "event",
+      "p50": 11.647,
+      "p95": 13.153,
+      "p99": 18.645,
+      "max": 19.067
+    }
+  ]
+}

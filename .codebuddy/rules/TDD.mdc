@@ -1,0 +1,9 @@
+---
+description: 
+alwaysApply: true
+enabled: true
+updatedAt: 2026-11-10T11:24:00.529Z
+provider: 
+---
+
+功能变更先设计，按照 TDD的开发规范，先考虑测试，再去做逻辑

@@ -1,0 +1,11 @@
+[package]
+name = "xkafka-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+uuid = "1"
+xkafka-protocol = { path = "../xkafka-protocol" }
