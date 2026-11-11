@@ -168,7 +168,6 @@ pub(crate) struct Node {
     logs: LogManager,
     groups: GroupCoordinator,
     txns: TxnCoordinator,
-    sequences: BTreeMap<(i64, i16, String, i32), i32>,
     outbound: Vec<(i32, RaftMessage)>,
     join_waiters: BTreeMap<(String, String), oneshot::Sender<Vec<u8>>>,
     sync_waiters: BTreeMap<(String, String), oneshot::Sender<Vec<u8>>>,
@@ -296,7 +295,6 @@ impl Node {
             logs,
             groups,
             txns,
-            sequences: BTreeMap::new(),
             outbound: Vec::new(),
             join_waiters: BTreeMap::new(),
             sync_waiters: BTreeMap::new(),
@@ -1653,9 +1651,6 @@ impl Node {
                 }
             }
         }
-        if let Some(error) = self.check_sequences(topic, partition, &batches) {
-            return fail(error);
-        }
         if batches.len() == 1 {
             if let Some(commit) = batches[0].control_kind() {
                 let producer_id = batches[0].producer_id;
@@ -1679,12 +1674,12 @@ impl Node {
                 Ok(log) => log,
                 Err(_) => return fail(INVALID_REQUEST),
             };
-            match log.append(raw, epoch) {
+            match log.with_log(|log| log.append_idempotent_buffered(raw, epoch)) {
                 Ok(appended) => appended,
+                Err(xkafka_storage::StorageError::Producer(code)) => return fail(code),
                 Err(_) => return fail(INVALID_REQUEST),
             }
         };
-        self.commit_sequences(topic, partition, &batches);
         if self.refresh_hw(topic, partition).is_err() {
             eprintln!("xkafka-broker high watermark write failed {topic}-{partition}");
             return ProduceResponsePartition {
@@ -2246,49 +2241,6 @@ impl Node {
             }
         }
         latest.as_ref().and_then(|batch| batch.control_kind()) == Some(commit)
-    }
-
-    fn check_sequences(&mut self, topic: &str, partition: i32, batches: &[RecordBatch]) -> Option<i16> {
-        let mut local = self.sequences.clone();
-        for batch in batches {
-            if batch.producer_id < 0 || batch.base_sequence < 0 || batch.is_control() {
-                continue;
-            }
-            let key = (batch.producer_id, batch.producer_epoch, topic.to_string(), partition);
-            let expected = match local.get(&key).copied() {
-                Some(expected) => expected,
-                None => {
-                    // Unknown to the in-memory map — either a fresh producer or
-                    // a restart wiped the map. The producer state rebuilt from
-                    // the retained log is authoritative: it restores the next
-                    // expected sequence and rejects epochs already fenced.
-                    match self.logs.get_or_create(topic, partition).ok().map(|log| {
-                        log.with_log(|inner| Ok(inner.expected_sequence(batch.producer_id, batch.producer_epoch)))
-                    }) {
-                        Some(Ok(Some(expected))) => expected,
-                        _ => return Some(INVALID_REQUEST),
-                    }
-                }
-            };
-            if batch.base_sequence != expected {
-                return Some(INVALID_REQUEST);
-            }
-            local.insert(key, expected + batch.last_offset_delta.saturating_add(1));
-        }
-        None
-    }
-
-    fn commit_sequences(&mut self, topic: &str, partition: i32, batches: &[RecordBatch]) {
-        for batch in batches {
-            if batch.producer_id < 0 || batch.base_sequence < 0 || batch.is_control() {
-                continue;
-            }
-            let key = (batch.producer_id, batch.producer_epoch, topic.to_string(), partition);
-            let expected = self.sequences.get(&key).copied().unwrap_or(0);
-            if batch.base_sequence == expected {
-                self.sequences.insert(key, expected + batch.last_offset_delta.saturating_add(1));
-            }
-        }
     }
 
     fn refresh_hw(&mut self, topic: &str, partition: i32) -> Result<(), ()> {
@@ -4291,6 +4243,43 @@ mod tests {
     }
 
     #[test]
+    fn transactional_produce_retry_returns_the_original_offset() {
+        let dir = scratch("txn-retry-dedupe");
+        let mut node = open_node(&dir);
+        create_topic(&mut node, "orders", 1);
+        let response = node.init_producer(&InitProducerIdRequest {
+            transactional_id: Some("t".into()),
+            transaction_timeout_ms: 10_000,
+        });
+        let decoded = decode_init_producer_id_response(&response).unwrap();
+        assert_eq!(decoded.error_code, NONE);
+        node.add_partitions(&AddPartitionsToTxnRequest {
+            transactional_id: "t".into(),
+            producer_id: decoded.producer_id,
+            producer_epoch: decoded.producer_epoch,
+            topics: vec![xkafka_protocol::TxnTopic { name: "orders".into(), partitions: vec![0] }],
+        });
+        let batch = txn_batch(b"pay", decoded.producer_id, decoded.producer_epoch, 0);
+        let (first_code, first_offset) =
+            produce_raw_with_offset(&mut node, Some("t"), "orders", 0, batch.clone());
+        assert_eq!(first_code, NONE);
+        let leo = node.logs.get("orders", 0).map(|log| log.leo()).unwrap_or(-1);
+        // The ack was lost in flight; the producer retries the identical batch.
+        // The broker must recognize the duplicate and hand back the original
+        // offset instead of rejecting with INVALID_REQUEST.
+        let (retry_code, retry_offset) =
+            produce_raw_with_offset(&mut node, Some("t"), "orders", 0, batch);
+        assert_eq!(retry_code, NONE, "an identical retry is a duplicate, not an error");
+        assert_eq!(retry_offset, first_offset, "the duplicate maps back to the original offset");
+        assert_eq!(
+            node.logs.get("orders", 0).map(|log| log.leo()).unwrap_or(-1),
+            leo,
+            "the retry appended nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn idempotent_sequence_survives_broker_restart() {
         let dir = scratch("seq-restart");
         let mut node = open_node(&dir);
@@ -4307,8 +4296,13 @@ mod tests {
             NONE,
             "the expected sequence is rebuilt from the retained log"
         );
-        // A stale sequence is still rejected after the restart.
-        assert_eq!(produce_raw(&mut node, None, "orders", 0, txn_batch(b"stale", 5, 0, 0)), INVALID_REQUEST);
+        // A stale sequence is still rejected after the restart — the plan
+        // recognizes it as a sequence clash (same seq, different CRC) and
+        // answers with the precise code instead of a blanket INVALID_REQUEST.
+        assert_eq!(
+            produce_raw(&mut node, None, "orders", 0, txn_batch(b"stale", 5, 0, 0)),
+            xkafka_protocol::OUT_OF_ORDER_SEQUENCE_NUMBER
+        );
     }
 
     fn plain_batch(value: &[u8]) -> Vec<u8> {
@@ -4334,6 +4328,27 @@ mod tests {
         }));
         let decoded = decode_produce_response(&body).unwrap();
         decoded.topics[0].partitions[0].error_code
+    }
+
+    fn produce_raw_with_offset(
+        node: &mut Node,
+        txn: Option<&str>,
+        topic: &str,
+        partition: i32,
+        raw: Vec<u8>,
+    ) -> (i16, i64) {
+        let body = respond(node.produce(&ProduceRequest {
+            transactional_id: txn.map(str::to_string),
+            acks: 1,
+            timeout_ms: 1_000,
+            topics: vec![ProduceTopic {
+                name: topic.into(),
+                partitions: vec![ProducePartition { index: partition, records: Some(raw) }],
+            }],
+        }));
+        let decoded = decode_produce_response(&body).unwrap();
+        let part = &decoded.topics[0].partitions[0];
+        (part.error_code, part.base_offset)
     }
 
     fn end_code(node: &mut Node, id: &str, producer_id: i64, epoch: i16, commit: bool) -> i16 {
