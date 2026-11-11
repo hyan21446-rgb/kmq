@@ -22,6 +22,15 @@
 
 结论：**无回归**。新代码的被动开销可忽略——密度校验放宽只移除断言（不进读写热路径的字节处理），tick 扩展按 image 的 config 过滤短路，`check_sequences` 回退仅在内存表未命中（新 producer 或重启后首批）时发生。compaction/retention.bytes **激活时**的行为未在吞吐维度测量（compaction 的全量重扫 sealed 前缀对大日志是已知待优化项，见 current-state 文档）；事务超时 abort 的 tick 扫描量级为 O(open txns)，基准中为 0。
 
+Mapped 模式补测（`XKAFKA_MAPPED=1 tps_probe`，历史锚点来自 2026-11-10 的批量对照）：
+
+| 场景 | 历史基线 | 本次（多轮） | 判定 |
+| --- | ---: | ---: | --- |
+| Mapped RF=3 acks=1 单分区 | 289 万/s | **2,944,548/s** | +2%，持平 |
+| Mapped RF=3 acks=all 单分区 | 307 万/s | 2,670k / 2,905k / 2,876k（首轮为冷启动离群，稳定值 ~289 万） | −6%，Mapped 的 msync 竞争方差内 |
+
+Mapped 补测动机：本轮放宽的 `Segment::recover` 密度断言同时覆盖 Mapped 预分配段的重开路径（全零头部仍提前终止扫描，稀疏 offset 通过）；另核实 compact 重建的 head 段 `map: None` 并非缺陷——sealed 段在 `seal_active` 时本就解除映射，active 段不参与 compaction，Mapped 的 memcpy 追加路径不受影响。
+
 ## 2026-11-10（晚）：端到端吞吐与资源基线（`baseline` 示例）
 
 `cargo run --offline --release -p xkafka-broker --example baseline -- [durable|mapped]`。单 broker（三者进程内：broker + 客户端），100B/1KiB/10KiB × 1/16 分区，8 个生产者各发 500 条/批、acks=1、持续 2 秒；同时挂 2 个**提交消费组**（每组单成员，避免 rebalance 风暴）实时追赶；写停后每分区一个连接从 0 全量重读（积压）。每场景记录 produce 速率与请求延迟分位、实时组速率、积压速率、CPU/RSS 增量（`ps -o cputime=,rss=`，含客户端本进程）与物理同步次数（`global_sync_count()`，FULLFSYNC + msync）。两个模式跑同一矩阵，最后关停重开测恢复时间。
