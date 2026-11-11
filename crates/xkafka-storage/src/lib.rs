@@ -695,6 +695,39 @@ impl Log {
         Ok(new_start)
     }
 
+    /// DeleteRecords (api 21): drop the prefix up to `offset` on request.
+    /// Same safety shape as the retention sweeps — whole sealed segments
+    /// whose `next_offset <= offset` only, the active segment always kept,
+    /// and data at or past the HW never touched (callers reject offsets
+    /// beyond the HW before reaching here). An offset below the current
+    /// log start is an idempotent no-op; one landing mid-segment stops at
+    /// the segment boundary. Returns the low watermark actually reached.
+    pub fn delete_records_before(&mut self, offset: i64) -> Result<i64> {
+        if offset > self.hw {
+            return Err(StorageError::OffsetOutOfRange { offset, start: self.log_start, end: self.hw });
+        }
+        if offset <= self.log_start {
+            return Ok(self.log_start);
+        }
+        while self.segments.len() > 1 && self.segments[0].next_offset <= offset {
+            let segment = self.segments.remove(0);
+            let log_path = segment.path.clone();
+            let index_path = segment.path.with_extension("index");
+            drop(segment); // unmap and close before unlinking
+            let _ = fs::remove_file(&log_path);
+            let _ = fs::remove_file(&index_path);
+            self.directory_dirty = true;
+        }
+        let new_start = self.segments[0].base_offset;
+        if new_start != self.log_start {
+            self.log_start = new_start;
+            self.txns.drop_below(new_start);
+            self.rewrite_txn_snapshot();
+            self.flush()?;
+        }
+        Ok(new_start)
+    }
+
     /// Log compaction (Kafka's `cleanup.policy=compact` core): rewrite the
     /// sealed segment prefix keeping only batches that hold each key's latest
     /// record, copied verbatim so offsets survive (the log end and HW never
@@ -1366,6 +1399,10 @@ mod tests {
         .unwrap()
     }
 
+    fn value_batch(value: &[u8]) -> Vec<u8> {
+        keyed_batch(b"k", value)
+    }
+
     #[test]
     fn compaction_only_rescans_the_dirty_segments() {
         let dir = std::env::temp_dir().join(format!("xk-compact-gen-{}", std::process::id()));
@@ -1481,6 +1518,49 @@ mod tests {
             }
         }
         assert_eq!(keys, vec![b"b".to_vec(), b"x".to_vec(), b"y".to_vec()], "a is fully gone — no resurrection");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_records_before_drops_whole_sealed_segments() {
+        let dir = std::env::temp_dir().join(format!("xk-delrec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 60).unwrap();
+        // Four one-batch segments: offsets 0..4, the last is the active one.
+        for value in [b"v0".as_slice(), b"v1".as_slice(), b"v2".as_slice(), b"v3".as_slice()] {
+            log.append(&value_batch(value), 0).unwrap();
+        }
+        log.set_high_watermark(4).unwrap();
+        assert_eq!(log.segments.len(), 4, "one batch per segment");
+
+        // Delete up to offset 2: the two sealed segments under it go away,
+        // the active segment (v3) survives, and the log start lands on the
+        // first retained segment's base offset.
+        let reached = log.delete_records_before(2).unwrap();
+        assert_eq!(reached, 2);
+        assert_eq!(log.log_start(), 2);
+        assert_eq!(log.segments.len(), 2, "only the prefix under the offset goes");
+        let read = log.read(log.log_start(), 10, log.high_watermark()).unwrap();
+        let values: Vec<Vec<u8>> = decode_batches(&read.records)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|batch| batch.records)
+            .map(|record| record.value.unwrap_or_default())
+            .collect();
+        assert!(values.iter().any(|value| value.as_slice() == b"v2"));
+        assert!(values.iter().all(|value| value.as_slice() != b"v0" && value.as_slice() != b"v1"));
+
+        // An offset below the log start is an idempotent no-op.
+        assert_eq!(log.delete_records_before(0).unwrap(), 2);
+
+        // Past the high watermark is refused outright.
+        assert!(log.delete_records_before(5).is_err());
+
+        // The deletion survives a reopen.
+        drop(log);
+        let log = Log::open(&dir, 60).unwrap();
+        assert_eq!(log.log_start(), 2);
+        assert_eq!(log.segments.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

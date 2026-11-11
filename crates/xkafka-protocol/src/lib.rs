@@ -41,6 +41,33 @@ mod tests {
     }
 
     #[test]
+    fn delete_records_roundtrip() {
+        let req = DeleteRecordsRequest {
+            topics: vec![DeleteRecordsTopic {
+                name: "orders".into(),
+                partitions: vec![DeleteRecordsPartition { partition: 0, offset: 42 }],
+            }],
+            timeout_ms: 1000,
+        };
+        let body = roundtrip_frame(DELETE_RECORDS, 0, &encode_delete_records_request(0, &req).unwrap());
+        assert_eq!(decode_delete_records_request(0, &body).unwrap(), req);
+        let resp = DeleteRecordsResponse {
+            throttle_ms: 0,
+            topics: vec![DeleteRecordsResponseTopic {
+                name: "orders".into(),
+                partitions: vec![DeleteRecordsResponsePartition {
+                    partition: 0,
+                    low_watermark: 42,
+                    error_code: NONE,
+                }],
+            }],
+        };
+        let encoded = encode_delete_records_response(0, &resp).unwrap();
+        assert_eq!(decode_delete_records_response(0, &encoded).unwrap(), resp);
+        assert!(broker_api_versions().api_keys.iter().any(|(key, _, _)| *key == DELETE_RECORDS));
+    }
+
+    #[test]
     fn sasl_handshake_roundtrip() {
         let req = SaslHandshakeRequest { mechanism: "PLAIN".into() };
         let body = roundtrip_frame(SASL_HANDSHAKE, 1, &encode_sasl_handshake_request(1, &req).unwrap());

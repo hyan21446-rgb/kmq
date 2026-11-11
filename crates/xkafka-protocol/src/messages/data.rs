@@ -33,6 +33,128 @@ pub struct SaslHandshakeResponse {
 }
 
 /// SASL/PLAIN handshake (api 17, v1 — not flexible).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsPartition {
+    pub partition: i32,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsTopic {
+    pub name: String,
+    pub partitions: Vec<DeleteRecordsPartition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsRequest {
+    pub topics: Vec<DeleteRecordsTopic>,
+    pub timeout_ms: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResponsePartition {
+    pub partition: i32,
+    pub low_watermark: i64,
+    pub error_code: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResponseTopic {
+    pub name: String,
+    pub partitions: Vec<DeleteRecordsResponsePartition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResponse {
+    pub throttle_ms: i32,
+    pub topics: Vec<DeleteRecordsResponseTopic>,
+}
+
+/// DeleteRecords (api 21, v0 — not flexible).
+pub fn encode_delete_records_request(version: i16, req: &DeleteRecordsRequest) -> Result<Vec<u8>> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_array_len(&mut out, req.topics.len());
+    for topic in &req.topics {
+        write_string(&mut out, &topic.name);
+        write_array_len(&mut out, topic.partitions.len());
+        for partition in &topic.partitions {
+            write_i32(&mut out, partition.partition);
+            write_i64(&mut out, partition.offset);
+        }
+    }
+    write_i32(&mut out, req.timeout_ms);
+    Ok(out)
+}
+
+pub fn decode_delete_records_request(version: i16, buf: &[u8]) -> Result<DeleteRecordsRequest> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let topic_len = dec.read_array_len()?;
+    let mut topics = Vec::with_capacity(topic_len);
+    for _ in 0..topic_len {
+        let name = dec.read_string()?;
+        let partition_len = dec.read_array_len()?;
+        let mut partitions = Vec::with_capacity(partition_len);
+        for _ in 0..partition_len {
+            let partition = dec.read_i32()?;
+            let offset = dec.read_i64()?;
+            partitions.push(DeleteRecordsPartition { partition, offset });
+        }
+        topics.push(DeleteRecordsTopic { name, partitions });
+    }
+    let timeout_ms = dec.read_i32()?;
+    finish(&dec)?;
+    Ok(DeleteRecordsRequest { topics, timeout_ms })
+}
+
+pub fn encode_delete_records_response(version: i16, resp: &DeleteRecordsResponse) -> Result<Vec<u8>> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_i32(&mut out, resp.throttle_ms);
+    write_array_len(&mut out, resp.topics.len());
+    for topic in &resp.topics {
+        write_string(&mut out, &topic.name);
+        write_array_len(&mut out, topic.partitions.len());
+        for partition in &topic.partitions {
+            write_i32(&mut out, partition.partition);
+            write_i64(&mut out, partition.low_watermark);
+            write_i16(&mut out, partition.error_code);
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_delete_records_response(version: i16, buf: &[u8]) -> Result<DeleteRecordsResponse> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let throttle_ms = dec.read_i32()?;
+    let topic_len = dec.read_array_len()?;
+    let mut topics = Vec::with_capacity(topic_len);
+    for _ in 0..topic_len {
+        let name = dec.read_string()?;
+        let partition_len = dec.read_array_len()?;
+        let mut partitions = Vec::with_capacity(partition_len);
+        for _ in 0..partition_len {
+            let partition = dec.read_i32()?;
+            let low_watermark = dec.read_i64()?;
+            let error_code = dec.read_i16()?;
+            partitions.push(DeleteRecordsResponsePartition { partition, low_watermark, error_code });
+        }
+        topics.push(DeleteRecordsResponseTopic { name, partitions });
+    }
+    finish(&dec)?;
+    Ok(DeleteRecordsResponse { throttle_ms, topics })
+}
+
 pub fn encode_sasl_handshake_request(version: i16, req: &SaslHandshakeRequest) -> Result<Vec<u8>> {
     if version != 1 {
         return Err(unsupported(version));
