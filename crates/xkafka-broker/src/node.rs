@@ -336,6 +336,7 @@ impl Node {
         self.ensure_bootstrap();
         self.reconcile_isr();
         self.enforce_retention();
+        self.compact_topics(now_ms);
         for done in self.groups.advance(now_ms) {
             if let Some(tx) = self.join_waiters.remove(&(done.group, done.member_id.clone())) {
                 let _ = tx.send(encode_join_outcome(&done.outcome));
@@ -378,6 +379,27 @@ impl Node {
                     if let Some(retention_bytes) = retention_bytes {
                         let _ = log.with_log(|log| log.enforce_retention_bytes(retention_bytes));
                     }
+                }
+            }
+        }
+    }
+
+    /// Compaction sweep: topics carrying `cleanup.policy=compact` get their
+    /// sealed prefixes rewritten to the latest record per key. `Log::compact`
+    /// throttles itself, so calling every tick is cheap (one clock check per
+    /// partition).
+    fn compact_topics(&mut self, now_ms: u64) {
+        let topics: Vec<(String, Vec<i32>)> = self
+            .image
+            .topics
+            .values()
+            .filter(|topic| topic.configs.get("cleanup.policy").map(String::as_str) == Some("compact"))
+            .map(|topic| (topic.name.clone(), topic.partitions.keys().copied().collect()))
+            .collect();
+        for (topic, partitions) in topics {
+            for partition in partitions {
+                if let Some(log) = self.logs.get(&topic, partition) {
+                    let _ = log.with_log(|log| log.compact_at(now_ms));
                 }
             }
         }
@@ -3072,6 +3094,12 @@ fn normalize_topic_configs(raw: &[(String, Option<String>)]) -> Result<Vec<(Stri
                     _ => return Err(INVALID_CONFIG),
                 }
             }
+            // Compaction policy: only the two Kafka values are accepted.
+            "cleanup.policy" => match value.as_deref().map(str::trim) {
+                Some("compact") => configs.push((key.clone(), "compact".into())),
+                Some("delete") => configs.push((key.clone(), "delete".into())),
+                _ => return Err(INVALID_CONFIG),
+            },
             // Size-based retention, bytes per partition. A zero cap would
             // delete the log down to its active segment on every sweep, so
             // require at least one byte.
@@ -4176,6 +4204,67 @@ mod tests {
         batch.base_sequence = sequence;
         batch.attributes = 0x10;
         encode_batch(&batch).unwrap()
+    }
+
+    #[test]
+    fn compact_policy_topic_is_compacted_by_the_tick() {
+        let dir = scratch("compact-policy");
+        let mut cfg = crate::BrokerConfig::new(1, &dir);
+        cfg.segment_max_bytes = 60;
+        let mut node = Node::open(&cfg, 1).unwrap();
+        // The policy value is validated: garbage is rejected outright.
+        assert_eq!(create_topic_with(&mut node, "bad", &[("cleanup.policy", "both")]), INVALID_CONFIG);
+        assert_eq!(create_topic_with(&mut node, "state", &[("cleanup.policy", "compact")]), NONE);
+
+        let keyed = |key: &[u8], value: &[u8]| {
+            encode_batch(&RecordBatch::new(vec![Record {
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: Some(key.to_vec()),
+                value: Some(value.to_vec()),
+                headers: Vec::new(),
+            }]))
+            .unwrap()
+        };
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"a", b"v1")), NONE);
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"b", b"w1")), NONE);
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"a", b"v2")), NONE);
+        assert_eq!(produce_raw(&mut node, None, "state", 0, keyed(b"c", b"x1")), NONE);
+        node.refresh_hw("state", 0).ok();
+        node.tick(0);
+        // The first tick compacted; a second tick at the same instant is a
+        // throttled no-op, which must not disturb the log.
+        node.tick(0);
+
+        let sorted: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut pairs = Vec::new();
+            if let Some(log) = node.logs.get("state", 0) {
+                let _ = log.with_log(|log| {
+                    let read = log.read(log.log_start(), 4096, log.high_watermark())?;
+                    for batch in decode_batches(&read.records).unwrap_or_default() {
+                        for record in batch.records {
+                            pairs.push((
+                                record.key.clone().unwrap_or_default(),
+                                record.value.clone().unwrap_or_default(),
+                            ));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            pairs.sort();
+            pairs
+        };
+        assert_eq!(
+            sorted,
+            vec![
+                (b"a".to_vec(), b"v2".to_vec()),
+                (b"b".to_vec(), b"w1".to_vec()),
+                (b"c".to_vec(), b"x1".to_vec()),
+            ],
+            "each key survives with its latest value only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

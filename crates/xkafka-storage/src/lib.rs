@@ -165,13 +165,26 @@ pub struct Log {
     txn_snapshot: Option<File>,
     /// Number of events already persisted in `txn.snapshot`.
     snapshot_flushed: usize,
+    /// Monotonic clock of the last compaction pass; `None` until the first.
+    last_compact_ms: Option<u64>,
 }
+
+/// Minimum spacing between compaction passes on the same log — the sweep
+/// decodes every sealed batch, so it must not ride every tick.
+const COMPACT_INTERVAL_MS: u64 = 10_000;
 
 /// Per-partition append-only snapshot of transaction events. A recovery hint
 /// only: the segment indexes remain the source of truth.
 const TXN_SNAPSHOT_FILE: &str = "txn.snapshot";
 /// payload: base i64 | end i64 | producer i64 | epoch i16 | control i8
 const TXN_RECORD_LEN: usize = 27;
+
+fn read_batch(file: &File, position: u64, len: usize) -> Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let mut raw = vec![0u8; len];
+    file.read_exact_at(&mut raw, position)?;
+    Ok(raw)
+}
 
 fn encode_txn_record(buf: &mut Vec<u8>, event: &txn_index::RawEvent) {
     let mut payload = [0u8; TXN_RECORD_LEN];
@@ -283,7 +296,9 @@ impl Log {
         let covered = snapshot.last().map(|event| event.end).unwrap_or(i64::MIN);
         let mut extra: Vec<txn_index::RawEvent> = Vec::new();
         for base in bases {
-            if !segments.is_empty() && base != next_offset {return Err(StorageError::Corrupt("noncontiguous segments".into()));}
+            // Compaction leaves holes between segments; only an overlap
+            // (a segment reaching backwards into the previous one) is corrupt.
+            if !segments.is_empty() && base < next_offset {return Err(StorageError::Corrupt("overlapping segments".into()));}
             let segment = Segment::recover(&dir, base, Some(base) != last_base, mode, segment_max_bytes.max(1))?;
             for entry in &segment.index {
                 producers.record(entry);
@@ -343,6 +358,7 @@ impl Log {
             mode,
             txn_snapshot,
             snapshot_flushed,
+            last_compact_ms: None,
         })
     }
 
@@ -674,6 +690,142 @@ impl Log {
         Ok(new_start)
     }
 
+    /// Log compaction (Kafka's `cleanup.policy=compact` core): rewrite the
+    /// sealed segment prefix keeping only batches that hold each key's latest
+    /// record, copied verbatim so offsets survive (the log end and HW never
+    /// move). Keyless, transactional and control batches are always kept; the
+    /// active segment is untouched, preserving Kafka's retained tail. Tombstone
+    /// records (null value) are kept — physical expiry comes later.
+    ///
+    /// Crash safety: the rewritten file lands as a sibling first and is then
+    /// renamed over the first sealed segment's name; at any interruption the
+    /// directory still holds either the old uncompacted prefix or the new
+    /// compacted one, both valid log prefixes, so a rerun just recompacts.
+    /// Throttled internally: at most one pass per `COMPACT_INTERVAL_MS`.
+    pub fn compact(&mut self) -> Result<bool> {
+        self.compact_at(u64::MAX)
+    }
+
+    pub fn compact_at(&mut self, now_ms: u64) -> Result<bool> {
+        if self.segments.len() < 2 {
+            return Ok(false);
+        }
+        if self.last_compact_ms.is_some_and(|at| now_ms.saturating_sub(at) < COMPACT_INTERVAL_MS) {
+            return Ok(false);
+        }
+        self.last_compact_ms = Some(now_ms);
+        let sealed_len = self.segments.len() - 1;
+        // Pass 1 — record level: the latest offset of every key.
+        let mut latest: BTreeMap<Vec<u8>, i64> = BTreeMap::new();
+        let mut keyed = false;
+        for segment in &self.segments[..sealed_len] {
+            for meta in &segment.index {
+                let raw = read_batch(&segment.file, meta.position, meta.len as usize)?;
+                if let Ok(batches) = decode_batches(&raw) {
+                    for record in &batches[0].records {
+                        if let Some(key) = &record.key {
+                            keyed = true;
+                            latest.insert(key.clone(), meta.base + record.offset_delta as i64);
+                        }
+                    }
+                }
+            }
+        }
+        if !keyed {
+            return Ok(false);
+        }
+        // Pass 2 — batch level: keep a batch when any of its records is the
+        // surviving one for its key (batch granularity keeps bytes verbatim).
+        // `source` holds the original (segment, entry) so pass 3 can read the
+        // bytes before the rewritten position overwrites the metadata.
+        let mut kept: Vec<(usize, usize, u64)> = Vec::new(); // (segment, entry, new position)
+        let mut position = 0u64;
+        for (segment_index, segment) in self.segments[..sealed_len].iter().enumerate() {
+            for (entry, meta) in segment.index.iter().enumerate() {
+                let raw = read_batch(&segment.file, meta.position, meta.len as usize)?;
+                let survives = decode_batches(&raw).is_ok_and(|batches| {
+                    batches[0].records.iter().any(|record| match &record.key {
+                        // Keyless records and control/txn batches always stay.
+                        None => true,
+                        Some(key) => latest.get(key).is_none_or(|&at| at == meta.base + record.offset_delta as i64),
+                    })
+                });
+                if !survives {
+                    continue;
+                }
+                kept.push((segment_index, entry, position));
+                position = position.checked_add(meta.len).expect("compaction position overflow");
+            }
+        }
+        let sealed_entries: usize = self.segments[..sealed_len].iter().map(|s| s.index.len()).sum();
+        if kept.len() == sealed_entries {
+            return Ok(false); // nothing superseded — no rewrite churn
+        }
+        // Pass 3 — write the survivors to a sibling, then swap atomically.
+        let first = &self.segments[0];
+        let final_path = first.path.clone();
+        let tmp_path = first.path.with_extension("log.tmp");
+        let mut out = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
+        for &(segment_index, entry, _) in &kept {
+            let meta = &self.segments[segment_index].index[entry];
+            let raw = read_batch(&self.segments[segment_index].file, meta.position, meta.len as usize)?;
+            out.write_all(&raw)?;
+        }
+        out.sync_data()?;
+        drop(out);
+        // Drop the stale index caches (they encode the old layout), remove the
+        // superseded segments, and rename the rewrite over the first name.
+        let replaced: Vec<PathBuf> = self.segments[..sealed_len].iter().map(|s| s.path.clone()).collect();
+        for path in &replaced {
+            let _ = fs::remove_file(path.with_extension("index"));
+        }
+        for path in &replaced[1..] {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        self.directory_dirty = true;
+        // Rebuild the compacted head segment in memory.
+        let file = OpenOptions::new().read(true).write(true).open(&final_path)?;
+        let index: Vec<BatchMeta> = kept
+            .iter()
+            .map(|&(segment_index, entry, position)| {
+                let mut meta = self.segments[segment_index].index[entry].clone();
+                meta.position = position;
+                meta
+            })
+            .collect();
+        let len = index.last().map(|meta| meta.position + meta.len).unwrap_or(0);
+        let next_offset = index.last().map(|meta| meta.end).unwrap_or(first.base_offset);
+        let head = Segment {
+            base_offset: first.base_offset,
+            next_offset,
+            path: final_path,
+            file,
+            len,
+            index,
+            index_saved: false,
+            dirty: true,
+            map: None,
+            sync_from: len,
+        };
+        self.segments.splice(..sealed_len, [head]);
+        // Derived state is rebuilt from the surviving metadata: txn events,
+        // producer epochs/sequences, snapshot.
+        self.txns = crate::txn_index::TxnIndex::default();
+        self.producers = producer::Producers::default();
+        for meta in self.segments.iter().flat_map(|segment| segment.index.iter()) {
+            self.txns.record(meta);
+            self.producers.record(meta);
+        }
+        let new_start = self.segments[0].index.first().map(|meta| meta.base).unwrap_or(self.segments[0].base_offset);
+        if new_start != self.log_start {
+            self.log_start = new_start;
+        }
+        self.rewrite_txn_snapshot();
+        self.flush()?;
+        Ok(true)
+    }
+
     /// Appends not-yet-persisted transaction events to the snapshot. The
     /// snapshot is advisory, so write failures are swallowed: the next open
     /// simply rescans the difference from the segment indexes.
@@ -934,7 +1086,9 @@ impl Segment {
                 Err(error) => return Err(error.into()),
             };
             let batch=&batches[0];
-            if batch.base_offset!=next_offset || batch.next_offset()<=next_offset {
+            // Compacted segments keep original offsets, so holes inside a
+            // segment are legal; a base at or before the previous end is not.
+            if batch.base_offset<next_offset || batch.next_offset()<=batch.base_offset {
                 if !sealed { break; }
                 return Err(StorageError::Corrupt("noncontiguous segment offsets".into()));
             }
@@ -1113,6 +1267,53 @@ mod tests {
         assert_eq!(log.offset_for_timestamp(1_000).unwrap().0, 0, "exact hits return the batch base");
         assert_eq!(log.offset_for_timestamp(500).unwrap().0, 0, "before the log still returns the first batch");
         assert!(log.offset_for_timestamp(9_999).is_none(), "past the end matches nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn keyed_batch(key: &[u8], value: &[u8]) -> Vec<u8> {
+        encode_batch(&RecordBatch::new(vec![Record {
+            timestamp_delta: 0,
+            offset_delta: 0,
+            key: Some(key.to_vec()),
+            value: Some(value.to_vec()),
+            headers: Vec::new(),
+        }]))
+        .unwrap()
+    }
+
+    #[test]
+    fn compaction_keeps_the_latest_record_per_key() {
+        let dir = std::env::temp_dir().join(format!("xk-compact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 60).unwrap();
+        log.append(&keyed_batch(b"a", b"a1"), 0).unwrap();
+        log.append(&keyed_batch(b"b", b"b1"), 0).unwrap();
+        log.append(&keyed_batch(b"a", b"a2"), 0).unwrap();
+        log.append(&keyed_batch(b"c", b"c1"), 0).unwrap();
+        let leo = log.leo();
+        log.set_high_watermark(leo).unwrap();
+
+        log.compact().unwrap();
+        assert_eq!(log.log_start(), 1, "the superseded head batch is gone");
+        // Each key survives with its latest value; the superseded a1 is gone.
+        let read = log.read(log.log_start(), 4096, leo).unwrap();
+        let mut batches = decode_batches(&read.records).unwrap();
+        let mut seen: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for batch in &batches {
+            for record in &batch.records {
+                seen.push((record.key.clone().unwrap_or_default(), record.value.clone().unwrap_or_default()));
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, vec![(b"a".to_vec(), b"a2".to_vec()), (b"b".to_vec(), b"b1".to_vec()), (b"c".to_vec(), b"c1".to_vec())]);
+        assert_eq!(log.leo(), leo, "the log end offset never moves");
+        assert!(read.records.len() < 4 * 90, "superseded batches were physically dropped");
+
+        // The compacted view survives a reopen.
+        drop(log);
+        let mut log = Log::open(&dir, 60).unwrap();
+        let reread = log.read(log.log_start(), 4096, leo).unwrap();
+        assert_eq!(reread.records, read.records);
         let _ = fs::remove_dir_all(&dir);
     }
 

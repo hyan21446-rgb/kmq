@@ -36,7 +36,11 @@ pub(crate) fn load(path: &Path, base: i64) -> Option<Vec<BatchMeta>> {
             epoch:i16::from_be_bytes(bytes[40..42].try_into().ok()?),sequence:i32::from_be_bytes(bytes[42..46].try_into().ok()?),
             attributes:i16::from_be_bytes(bytes[46..48].try_into().ok()?),crc:u32::from_be_bytes(bytes[48..52].try_into().ok()?),
             control:match bytes[52] {0=>None,1=>Some(false),2=>Some(true),_=>return None}};
-        if entry.base!=offset || entry.end<=entry.base || entry.position!=position || entry.len<61 {return None;}
+        // Offsets may be sparse: a compacted segment keeps the original
+        // offsets of the surviving batches. Structural checks (dense ends,
+        // physical position continuity) still stand.
+        if entry.end<=entry.base || entry.position!=position || entry.len<61 {return None;}
+        if entry.base<offset {return None;}
         offset=entry.end; position=position.checked_add(entry.len)?; out.push(entry);
     }
     // No "index bytes == file length" check here: in `Mapped` mode the file is
