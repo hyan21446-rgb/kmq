@@ -55,7 +55,8 @@ use xkafka_protocol::{
     TxnOffsetCommitRequest, TxnPartitionResult, TxnTopicResult, COORDINATOR_NOT_AVAILABLE,
     EARLIEST_TIMESTAMP, INVALID_CONFIG, INVALID_PARTITIONS, INVALID_REPLICATION_FACTOR,
     ISOLATION_READ_COMMITTED, LATEST_TIMESTAMP, NOT_COORDINATOR, NOT_ENOUGH_REPLICAS,
-    NOT_LEADER_OR_FOLLOWER, OFFSET_OUT_OF_RANGE, TOPIC_ALREADY_EXISTS, UNKNOWN_TOPIC_OR_PARTITION,
+    NOT_LEADER_OR_FOLLOWER, OFFSET_OUT_OF_RANGE, REQUEST_TIMED_OUT, TOPIC_ALREADY_EXISTS,
+    UNKNOWN_TOPIC_OR_PARTITION,
 };
 use xkafka_raft::{Config, Envelope, HardState, Raft, Ready};
 use xkafka_storage::LogManager;
@@ -74,6 +75,9 @@ pub(crate) enum Action {
 pub(crate) struct CommitWait {
     waits: Vec<(i32, i64)>,
     body: Vec<u8>,
+    /// Released on the deadline instead of `body`: a stalled ack must
+    /// report a retriable error, never a success it cannot vouch for.
+    timeout_body: Vec<u8>,
     tx: oneshot::Sender<Vec<u8>>,
     deadline_ms: u64,
 }
@@ -1376,9 +1380,9 @@ impl Node {
     }
 
     pub(crate) fn offset_commit(&mut self, req: &OffsetCommitRequest, now_ms: u64) -> Action {
-        let (body, waits) =
+        let (body, timeout_body, waits) =
             self.finish_offset_commit(&req.group_id, &req.member_id, req.generation_id, &req.topics, true);
-        self.defer_commit_ack(body, waits, now_ms)
+        self.defer_commit_ack(body, timeout_body, waits, now_ms)
     }
 
     /// Parks a commit response until the ISR replicas of each touched offsets
@@ -1386,7 +1390,13 @@ impl Node {
     /// a coordinator failover. RF=1 (or empty) commits answer immediately; the
     /// rest are released by `resolve_commit_waits` on the node tick, or at the
     /// deadline (degrading to fire-and-forget rather than hanging the group).
-    fn defer_commit_ack(&mut self, body: Vec<u8>, waits: Vec<(i32, i64)>, now_ms: u64) -> Action {
+    fn defer_commit_ack(
+        &mut self,
+        body: Vec<u8>,
+        timeout_body: Vec<u8>,
+        waits: Vec<(i32, i64)>,
+        now_ms: u64,
+    ) -> Action {
         if waits.is_empty() || self.commit_replicated(&waits) {
             return Action::Respond(body);
         }
@@ -1394,6 +1404,7 @@ impl Node {
         self.commit_waits.push(CommitWait {
             waits,
             body,
+            timeout_body,
             tx,
             deadline_ms: now_ms + OFFSET_ACK_TIMEOUT_MS,
         });
@@ -1437,8 +1448,13 @@ impl Node {
         }
         let mut kept = Vec::new();
         for wait in std::mem::take(&mut self.commit_waits) {
-            if self.commit_replicated(&wait.waits) || now_ms >= wait.deadline_ms {
+            if self.commit_replicated(&wait.waits) {
                 let _ = wait.tx.send(wait.body);
+            } else if now_ms >= wait.deadline_ms {
+                // Stalled replication: report the retriable error. Sending
+                // the success body here could lose the commit across a
+                // coordinator failover while the client believes it holds.
+                let _ = wait.tx.send(wait.timeout_body);
             } else {
                 kept.push(wait);
             }
@@ -2139,28 +2155,26 @@ impl Node {
         generation: i32,
         topics: &[xkafka_protocol::OffsetCommitTopic],
         check_owner: bool,
-    ) -> (Vec<u8>, Vec<(i32, i64)>) {
+    ) -> (Vec<u8>, Vec<u8>, Vec<(i32, i64)>) {
         if check_owner && !self.owns(group) {
-            return (
-                encode_offset_commit_response(&OffsetCommitResponse {
-                    throttle_ms: 0,
-                    topics: topics
-                        .iter()
-                        .map(|topic| OffsetCommitResponseTopic {
-                            name: topic.name.clone(),
-                            partitions: topic
-                                .partitions
-                                .iter()
-                                .map(|partition| OffsetCommitResponsePartition {
-                                    partition_index: partition.partition_index,
-                                    error_code: NOT_COORDINATOR,
-                                })
-                                .collect(),
-                        })
-                        .collect(),
-                }),
-                Vec::new(),
-            );
+            let not_leader = encode_offset_commit_response(&OffsetCommitResponse {
+                throttle_ms: 0,
+                topics: topics
+                    .iter()
+                    .map(|topic| OffsetCommitResponseTopic {
+                        name: topic.name.clone(),
+                        partitions: topic
+                            .partitions
+                            .iter()
+                            .map(|partition| OffsetCommitResponsePartition {
+                                partition_index: partition.partition_index,
+                                error_code: NOT_COORDINATOR,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            });
+            return (not_leader.clone(), not_leader, Vec::new());
         }
         let mut response = Vec::new();
         let mut accepted = Vec::new();
@@ -2216,9 +2230,32 @@ impl Node {
         }
         let body = encode_offset_commit_response(&OffsetCommitResponse {
             throttle_ms: 0,
-            topics: response,
+            topics: response.clone(),
         });
-        (body, waits)
+        // Deadline body: same shape, every accepted partition flipped to a
+        // retriable error, so a stalled ack never fabricates success.
+        let timeout_body = encode_offset_commit_response(&OffsetCommitResponse {
+            throttle_ms: 0,
+            topics: response
+                .iter()
+                .map(|topic| OffsetCommitResponseTopic {
+                    name: topic.name.clone(),
+                    partitions: topic
+                        .partitions
+                        .iter()
+                        .map(|partition| OffsetCommitResponsePartition {
+                            partition_index: partition.partition_index,
+                            error_code: if partition.error_code == NONE {
+                                REQUEST_TIMED_OUT
+                            } else {
+                                partition.error_code
+                            },
+                        })
+                        .collect(),
+                })
+                .collect(),
+        });
+        (body, timeout_body, waits)
     }
 
     /// Appends offset commits and returns the (partition, post-append LEO)
@@ -4134,6 +4171,69 @@ mod tests {
         node.tick(1_200);
         let body = waiter.try_recv().expect("ack released once the ISR replica fetched");
         assert!(!body.is_empty());
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The deadline path of a stalled commit ack must answer
+    /// REQUEST_TIMED_OUT — never a fabricated success: an acknowledged
+    /// commit must survive a coordinator failover, and one whose record
+    /// may still live only on this broker does not. The client retries,
+    /// which is idempotent, and the retry acks clean once replication
+    /// resumes.
+    #[test]
+    fn offset_commit_timeout_answers_retriable_error() {
+        let dir = scratch("commit-timeout");
+        let mut node = open_node(&dir);
+        node.image.apply(&MetadataRecord::CreateTopic {
+            name: CONSUMER_OFFSETS_TOPIC.into(),
+            id: Uuid::from_u128(52),
+            internal: true,
+            partitions: vec![PartitionSpec {
+                partition: 0,
+                leader: 1,
+                leader_epoch: 0,
+                replicas: vec![1, 2],
+                isr: vec![1, 2],
+            }],
+            configs: Vec::new(),
+        });
+        let req = OffsetCommitRequest {
+            group_id: "stalled".into(),
+            generation_id: -1,
+            member_id: String::new(),
+            group_instance_id: None,
+            topics: vec![xkafka_protocol::OffsetCommitTopic {
+                name: "orders".into(),
+                partitions: vec![xkafka_protocol::OffsetCommitPartition {
+                    partition_index: 0,
+                    committed_offset: 7,
+                    committed_leader_epoch: -1,
+                    metadata: None,
+                }],
+            }],
+        };
+        let mut waiter = match node.offset_commit(&req, 900) {
+            Action::Later(rx) => rx,
+            _ => panic!("commit must wait for ISR replication"),
+        };
+        node.tick(1_000);
+        assert!(waiter.try_recv().is_err(), "ack held while the ISR replica lags");
+        // Past the deadline with the follower still stalled: the released
+        // ack reports REQUEST_TIMED_OUT, not success.
+        node.tick(6_100);
+        let body = waiter.try_recv().expect("deadline releases the ack");
+        let resp = xkafka_protocol::decode_offset_commit_response(&body).unwrap();
+        assert_eq!(resp.topics[0].partitions[0].error_code, REQUEST_TIMED_OUT);
+        // The client retries once replication resumed: clean immediate ack.
+        node.logs
+            .get(CONSUMER_OFFSETS_TOPIC, 0)
+            .unwrap()
+            .note_follower(2, 10_000, 6_150);
+        match node.offset_commit(&req, 6_200) {
+            Action::Respond(_) => {}
+            _ => panic!("retry after replication resumed must ack immediately"),
+        }
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
     }

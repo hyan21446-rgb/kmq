@@ -47,6 +47,77 @@ async fn delete_records_trims_the_prefix_over_the_wire() {
 }
 
 #[tokio::test]
+async fn stalled_commit_ack_reports_the_error_and_retry_wins() {
+    // The 5s ack deadline must pass with the follower still inside the ISR
+    // (a shrunk ISR would legitimately ack from the local durable append
+    // alone), so the lag-based shrink stays out of the picture too.
+    let (root, brokers) = start_quorum_with("commit-timeout", |config| {
+        config.replica_lag_timeout_ms = u64::MAX;
+        config.replica_lag_max_records = u64::MAX;
+    })
+    .await;
+    // Find the controller to create the working topic.
+    let mut controller = None;
+    for _ in 0..50 {
+        for broker in &brokers {
+            let Ok(mut client) = Client::connect(&format!("127.0.0.1:{}", broker.port())).await else {
+                continue;
+            };
+            let Ok(metadata) = client.metadata(None).await else { continue };
+            if metadata.controller_id > 0 {
+                controller = Some(metadata.controller_id);
+            }
+        }
+        if controller.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let controller = controller.expect("controller elected");
+    let mut client =
+        Client::connect(&format!("127.0.0.1:{}", brokers[(controller as usize) - 1].port()))
+            .await
+            .unwrap();
+    client.create_topic("orders", 1, 1).await.expect("create");
+    client.produce("orders", 0, &[b"a", b"b", b"c"], 1).await.expect("produce");
+
+    // Stall every offsets-partition replication on whichever broker owns it.
+    for broker in &brokers {
+        for partition in 0..8 {
+            broker.stop_replication("__consumer_offsets", partition).await;
+        }
+    }
+    // Let the replication loop run at least one tick past the stop so
+    // in-flight drains are dropped (their connections are reaped) before
+    // the commit lands; otherwise a parked replica fetch can still deliver
+    // the record and legitimately cover the ack.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The commit ack can no longer be vouched for: it must surface failure
+    // instead of fabricating success. The precise REQUEST_TIMED_OUT code is
+    // asserted at the node level; on a saturated test machine the tick can
+    // starve past the serve-side cap and the transport surfaces the failure
+    // first — both forms prove no success was fabricated.
+    client
+        .commit("app", -1, "", &[("orders".into(), 0, 3)])
+        .await
+        .expect_err("stalled replication must not ack success");
+
+    // Replication resumes and the retry acks clean; the offset is visible.
+    for broker in &brokers {
+        for partition in 0..8 {
+            broker.resume_replication("__consumer_offsets", partition).await;
+        }
+    }
+    client.commit("app", -1, "", &[("orders".into(), 0, 3)]).await.expect("retry acks");
+    assert_eq!(client.fetch_offset("app", "orders", 0).await.unwrap(), 3);
+
+    for broker in brokers {
+        broker.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn produce_consume_txn_and_restart() {
     let dir = scratch("core");
     let broker = Broker::start(BrokerConfig::new(1, &dir)).await.expect("start");
