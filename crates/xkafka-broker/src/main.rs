@@ -17,6 +17,10 @@ async fn main() {
                 config.election_ticks = need(&mut args, "--election-ticks").parse().expect("election ticks")
             }
             "--voter" => config.voters.push(parse_voter(&need(&mut args, "--voter"))),
+            "--quota-client-bytes" => {
+                config.quota_client_bytes_per_sec =
+                    need(&mut args, "--quota-client-bytes").parse().expect("quota bytes")
+            }
             "--sasl-plain-users" => {
                 config.sasl_plain_users = parse_users(&need(&mut args, "--sasl-plain-users"))
             }

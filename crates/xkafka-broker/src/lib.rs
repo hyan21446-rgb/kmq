@@ -128,6 +128,10 @@ pub struct BrokerConfig {
     /// inter-broker traffic (Raft, ISR reports, replica fetches) stays
     /// exempt — same posture as Kafka's PLAINTEXT inter-broker listener.
     pub sasl_plain_users: Vec<(String, String)>,
+    /// Per-connection client byte quota per second (request + response
+    /// frames against one budget); 0 disables. Inter-broker traffic is
+    /// never throttled.
+    pub quota_client_bytes_per_sec: u64,
     /// How long an in-sync replica may stay behind the leader's end offset
     /// before the leader reports it as lagging and the controller removes it
     /// from the ISR. This catches replicas whose process is alive (Raft
@@ -176,6 +180,7 @@ impl BrokerConfig {
             snapshot_interval: 1000,
             metrics_port: None,
             sasl_plain_users: Vec::new(),
+            quota_client_bytes_per_sec: 0,
             segment_max_bytes: 1024 * 1024 * 1024,
             persistence_mode: xkafka_storage::PersistenceMode::Durable,
             msync_interval_ms: 20,
@@ -275,9 +280,10 @@ impl Broker {
         let accept_tasks = tasks.clone();
         let accept_inflight = inflight.clone();
         let sasl_users: Arc<Vec<(String, String)>> = Arc::new(config.sasl_plain_users.clone());
+        let quota_limit = config.quota_client_bytes_per_sec;
         let tick_ms = config.tick_ms.max(10);
         tasks.lock().await.push(tokio::spawn(async move {
-            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone()).await;
+            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), quota_limit).await;
         }));
         let replica_node=node.clone();let replica_io=broker.io.clone();let replica_stop=stop.clone();
         let replica_conns=Arc::new(ReplicaConnections::new());
@@ -366,6 +372,7 @@ async fn accept_loop(
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
+    quota_limit: u64,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -381,8 +388,9 @@ async fn accept_loop(
                 let notify = notify.clone();
                 let inflight = inflight.clone();
                 let sasl_users = sasl_users.clone();
+                let quota_limit = quota_limit;
                 let handle = tokio::spawn(async move {
-                    let _ = serve(stream, node, io, stop, notify, inflight, sasl_users).await;
+                    let _ = serve(stream, node, io, stop, notify, inflight, sasl_users, quota_limit).await;
                 });
                 tasks.lock().await.push(handle);
             }
@@ -633,6 +641,51 @@ async fn pump(node: &Arc<Mutex<Node>>, inflight: &Arc<Mutex<BTreeSet<i32>>>) {
     }
 }
 
+/// Connection-level client quota: a 1s rolling byte budget charged by
+/// request and response frames. When the budget is spent the connection
+/// sleeps out the remainder before the next request is served —
+/// Kafka's throttle posture (delay, never drop). A zero limit disables
+/// the tracker entirely; inter-broker connections never consult it
+/// (fairness must not trade availability for replication).
+struct Quota {
+    limit: u64,
+    window_start: std::time::Instant,
+    charged: u64,
+}
+
+impl Quota {
+    fn new(limit: u64) -> Self {
+        Self { limit, window_start: std::time::Instant::now(), charged: 0 }
+    }
+
+    fn charge(&mut self, bytes: u64) {
+        if self.limit == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.charged = 0;
+        }
+        self.charged += bytes;
+    }
+
+    /// Sleep out the remainder of the window once the budget is spent,
+    /// then start a fresh window.
+    async fn throttle(&mut self) {
+        if self.limit == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.window_start);
+        if elapsed < Duration::from_secs(1) && self.charged >= self.limit {
+            tokio::time::sleep(Duration::from_secs(1) - elapsed).await;
+        }
+        self.window_start = std::time::Instant::now();
+        self.charged = 0;
+    }
+}
+
 async fn serve(
     mut stream: TcpStream,
     node: Arc<Mutex<Node>>,
@@ -641,7 +694,13 @@ async fn serve(
     notify: Arc<Notify>,
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
+    quota_limit: u64,
 ) -> Result<(), BrokerError> {
+    // Client quota tracker: charged per request/response frame, throttled
+    // before the next request is served. The first frame classifies the
+    // connection; inter-broker traffic never touches the tracker.
+    let mut quota = Quota::new(quota_limit);
+    let mut client_traffic = true;
     // SASL gate: an empty user table disables authentication entirely (the
     // passthrough default every existing test relies on). Non-empty gates
     // client connections; the first frame classifies inter-broker traffic
@@ -671,11 +730,20 @@ async fn serve(
             classified = true;
             if header.api_key == RAFT || header.api_key == ISR_REPORT {
                 authenticated = true;
+                client_traffic = false;
             } else if header.api_key == FETCH
                 && decode_fetch_request(body).is_ok_and(|req| req.replica_id >= 0)
             {
                 authenticated = true;
+                client_traffic = false;
             }
+        }
+        if client_traffic {
+            quota.charge(frame.len() as u64);
+            // The throttle happens before the request is served, so a
+            // client that spent its budget observes its next exchange
+            // taking longer — nothing is dropped.
+            quota.throttle().await;
         }
         if !authenticated {
             match header.api_key {
@@ -756,14 +824,21 @@ async fn serve(
             if DataPlane::handles(&req) {
                 let response = io.produce(&req).await;
                 if io.halted() { break; }
-                if req.acks != 0 && write_response(&mut stream, header.api_key, header.api_version,
-                    header.correlation_id, &xkafka_protocol::encode_produce_response(&response)).await.is_err() { break; }
+                if req.acks != 0 {
+                    let bytes = xkafka_protocol::encode_produce_response(&response);
+                    let ok = write_response(&mut stream, header.api_key, header.api_version,
+                        header.correlation_id, &bytes).await.is_ok();
+                    if client_traffic {
+                        quota.charge(bytes.len() as u64);
+                    }
+                    if !ok { break; }
+                }
                 continue;
             }
         }
         if header.api_key == FETCH && header.api_version == V_FETCH {
             let Ok(req) = decode_fetch_request(body) else { break };
-            if !write_fetch(&mut stream, &io, &header, &req, &stop).await {
+            if !write_fetch(&mut stream, &io, &header, &req, &stop, &mut quota, client_traffic).await {
                 break;
             }
             continue;
@@ -780,6 +855,9 @@ async fn serve(
             }
             Action::Silent => {}
             Action::Respond(bytes) => {
+                if client_traffic {
+                    quota.charge(bytes.len() as u64);
+                }
                 if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &bytes).await.is_err() {
                     break;
                 }
@@ -789,6 +867,9 @@ async fn serve(
                     Ok(Ok(body)) => body,
                     _ => break,
                 };
+                if client_traffic {
+                    quota.charge(body.len() as u64);
+                }
                 if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &body).await.is_err() {
                     break;
                 }
@@ -813,6 +894,9 @@ async fn serve(
                 } else {
                     node.lock().await.finish_end(&job.transactional_id, &job.plan)
                 };
+                if client_traffic {
+                    quota.charge(body.len() as u64);
+                }
                 if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &body).await.is_err() {
                     break;
                 }
@@ -828,10 +912,15 @@ async fn write_fetch(
     header: &RequestHeader,
     req: &FetchRequest,
     stop: &AtomicBool,
+    quota: &mut Quota,
+    client_traffic: bool,
 ) -> bool {
     if io.halted() || stop.load(Ordering::SeqCst) { return false; }
     let body = io.fetch_wait(req).await;
     if io.halted() || stop.load(Ordering::SeqCst) { return false; }
+    if client_traffic {
+        quota.charge(body.len() as u64);
+    }
     write_response(stream, header.api_key, header.api_version, header.correlation_id, &body)
         .await
         .is_ok()
