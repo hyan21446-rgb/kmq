@@ -90,7 +90,7 @@ Record batch 只支持未压缩数据。ListOffsets 实现 earliest/latest，不
 | Offset | 成功 append 后更新内存；本机重启回放；`__consumer_offsets` RF=min(3, quorum)、8 分区（`offsets_topic_partitions`）按组 hash 分散 coordinator，副本正常 drain，提升的新 leader 重放本地副本；**commit ack 等 ISR 副本拉取**（`OFFSET_ACK_TIMEOUT_MS=5s` 超时降级为 fire-and-forget） | offset commit 超时降级窗口内 failover 仍可能丢最后数条 commit |
 | 管理 API | CreateTopics、DeleteTopics（元数据删除 + 分区目录清除）、DescribeConfigs（topic/broker 资源）、ListGroups、DescribeGroups | AdminClient 其余方法（DescribeCluster、DescribeConfigs 变更、reassignment 等）、v0 之外的管理 API 版本、组元数据持久化（重启后组内存态清空，仅 offsets 保留） |
 | 事务 | 多分区提交/中止、远端 marker、本地快照恢复、持久化 Commit/Abort 决议、决议不可翻转、重启续写 marker、幂等 EndTxn、**超时 abort**（transaction_timeout_ms，epoch fence + marker 路径复用，LSO 不再被挂起事务永久钉死） | 恢复重放的远端失败未单独测、事务 offsets 的原子可见性 |
-| 运维 | 命令行参数、stderr 日志、正常关闭 | 认证授权、TLS、指标、配额、磁盘容量治理、滚动升级 |
+| 运维 | 命令行参数、stderr 日志、正常关闭、Prometheus metrics（/metrics 端口可选）、**SASL/PLAIN 认证**（api 17/36 v1；`--sasl-plain-users user:pass,...` 或 `BrokerConfig.sasl_plain_users`，空表=禁用全放行；启用后 client 连接须 handshake+authenticate，常数时间比较全表不提前退出；Raft/ISR/副本 fetch（replica_id≥0）豁免——与 Kafka PLAINTEXT inter-broker 同构；错误凭证报 58 连接保持可重试） | TLS（PLAIN 明文，仅限可信网络）、伪造 replica_id 可绕过（PLAINTEXT 固有）、配额、磁盘容量治理、滚动升级 |
 
 协调器绑定 `__consumer_offsets` 分区 0 的 leader（Kafka 同款规则）：ISR 收缩提升分区 leader 时协调器职责随之移动，新 leader 重放本地 offsets 副本后开始服务，客户端 `find_coordinator` 自愈到新节点。offsets topic RF=min(3, quorum 大小)，副本随普通数据面 drain。成员/generation 状态不持久化——协调器故障后消费组重新 rebalance，属预期行为（与真实 Kafka 一致）。
 
