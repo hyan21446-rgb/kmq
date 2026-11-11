@@ -35,7 +35,7 @@ impl Producers {
         for entry in entries {if let Some(state)=self.0.get(&entry.producer){shadow.0.entry(entry.producer).or_insert_with(||state.clone());}}
         let mut out=Vec::with_capacity(entries.len());
         for meta in entries {
-            if meta.producer<0 {offset+=meta.end-meta.base;out.push(None);continue;}
+            if meta.producer<0 || meta.control.is_some() {offset+=meta.end-meta.base;out.push(None);continue;}
             if meta.epoch<0 || meta.sequence<0 {return Err(OUT_OF_ORDER_SEQUENCE_NUMBER);}
             if let Some(state)=shadow.0.get(&meta.producer) {
                 if meta.epoch<state.epoch {return Err(INVALID_PRODUCER_EPOCH);}

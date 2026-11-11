@@ -1368,6 +1368,31 @@ mod tests {
     }
 
     #[test]
+    fn plan_lets_control_batches_through() {
+        let dir = std::env::temp_dir().join(format!("xk-ctrl-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 80).unwrap();
+        let mut data = |seq: i32| {
+            let mut batch = decode_batches(&batch(b"payload")).unwrap().remove(0);
+            batch.producer_id = 9;
+            batch.producer_epoch = 3;
+            batch.base_sequence = seq;
+            encode_batch(&batch).unwrap()
+        };
+        // A marker carries base_sequence 0 and shares the producer with the
+        // data batches; it must not consume or collide with that producer's
+        // sequence space.
+        let marker = encode_batch(&RecordBatch::control_marker(9, 3, true)).unwrap();
+        log.append_idempotent_buffered(&data(0), 0).unwrap();
+        log.append_idempotent_buffered(&marker, 0)
+            .expect("control markers bypass the sequence plan");
+        log.append_idempotent_buffered(&data(1), 0)
+            .expect("the marker did not consume sequence space");
+        assert_eq!(log.leo(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn append_read_reopen_and_truncate() {
         let dir = std::env::temp_dir().join(format!("xkafka-log-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
