@@ -2215,14 +2215,28 @@ impl Node {
         latest.as_ref().and_then(|batch| batch.control_kind()) == Some(commit)
     }
 
-    fn check_sequences(&self, topic: &str, partition: i32, batches: &[RecordBatch]) -> Option<i16> {
+    fn check_sequences(&mut self, topic: &str, partition: i32, batches: &[RecordBatch]) -> Option<i16> {
         let mut local = self.sequences.clone();
         for batch in batches {
             if batch.producer_id < 0 || batch.base_sequence < 0 || batch.is_control() {
                 continue;
             }
             let key = (batch.producer_id, batch.producer_epoch, topic.to_string(), partition);
-            let expected = local.get(&key).copied().unwrap_or(0);
+            let expected = match local.get(&key).copied() {
+                Some(expected) => expected,
+                None => {
+                    // Unknown to the in-memory map — either a fresh producer or
+                    // a restart wiped the map. The producer state rebuilt from
+                    // the retained log is authoritative: it restores the next
+                    // expected sequence and rejects epochs already fenced.
+                    match self.logs.get_or_create(topic, partition).ok().map(|log| {
+                        log.with_log(|inner| Ok(inner.expected_sequence(batch.producer_id, batch.producer_epoch)))
+                    }) {
+                        Some(Ok(Some(expected))) => expected,
+                        _ => return Some(INVALID_REQUEST),
+                    }
+                }
+            };
             if batch.base_sequence != expected {
                 return Some(INVALID_REQUEST);
             }
@@ -4140,6 +4154,27 @@ mod tests {
         batch.base_sequence = sequence;
         batch.attributes = 0x10;
         encode_batch(&batch).unwrap()
+    }
+
+    #[test]
+    fn idempotent_sequence_survives_broker_restart() {
+        let dir = scratch("seq-restart");
+        let mut node = open_node(&dir);
+        create_topic(&mut node, "orders", 1);
+        // An idempotent producer at pid=5 epoch=0 writes seq 0 and 1.
+        assert_eq!(produce_raw(&mut node, None, "orders", 0, txn_batch(b"one", 5, 0, 0)), NONE);
+        assert_eq!(produce_raw(&mut node, None, "orders", 0, txn_batch(b"two", 5, 0, 1)), NONE);
+        drop(node);
+        // Restart wipes the in-memory sequence map; the expected sequence for
+        // seq=2 must come back from the producer state rebuilt off the log.
+        let mut node = open_node(&dir);
+        assert_eq!(
+            produce_raw(&mut node, None, "orders", 0, txn_batch(b"three", 5, 0, 2)),
+            NONE,
+            "the expected sequence is rebuilt from the retained log"
+        );
+        // A stale sequence is still rejected after the restart.
+        assert_eq!(produce_raw(&mut node, None, "orders", 0, txn_batch(b"stale", 5, 0, 0)), INVALID_REQUEST);
     }
 
     fn plain_batch(value: &[u8]) -> Vec<u8> {

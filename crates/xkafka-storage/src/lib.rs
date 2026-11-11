@@ -434,6 +434,12 @@ impl Log {
     pub fn durable_offset(&self) -> i64 { self.durable }
     pub fn sync_count(&self) -> u64 { self.syncs }
 
+    /// Next sequence this producer must send at `epoch`, rebuilt from the
+    /// retained log. `None` when the epoch was already fenced by a newer one.
+    pub fn expected_sequence(&self, producer: i64, epoch: i16) -> Option<i32> {
+        self.producers.expected(producer, epoch)
+    }
+
     pub fn append(&mut self, raw: &[u8], leader_epoch: i32) -> Result<AppendResult> {
         let appended = self.append_buffered(raw, leader_epoch)?;
         self.flush()?;
@@ -1078,6 +1084,24 @@ mod tests {
         assert_eq!(log.offset_for_timestamp(1_000).unwrap().0, 0, "exact hits return the batch base");
         assert_eq!(log.offset_for_timestamp(500).unwrap().0, 0, "before the log still returns the first batch");
         assert!(log.offset_for_timestamp(9_999).is_none(), "past the end matches nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expected_sequence_is_rebuilt_from_the_retained_log() {
+        let dir = std::env::temp_dir().join(format!("xk-seq-rebuild-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 80).unwrap();
+        let mut data = decode_batches(&batch(b"one")).unwrap().remove(0);
+        data.producer_id = 5;
+        data.producer_epoch = 0;
+        data.base_sequence = 0;
+        log.append(&encode_batch(&data).unwrap(), 0).unwrap();
+        drop(log);
+        let log = Log::open(&dir, 80).unwrap();
+        assert_eq!(log.expected_sequence(5, 0), Some(1), "next sequence survives the reopen");
+        assert_eq!(log.expected_sequence(5, 1), None, "a higher epoch must fence the old one");
+        assert_eq!(log.expected_sequence(6, 0), Some(0), "an unseen producer starts at zero");
         let _ = fs::remove_dir_all(&dir);
     }
 

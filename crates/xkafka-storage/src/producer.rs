@@ -7,6 +7,17 @@ struct Producer { epoch: i16, next: i32, recent: VecDeque<BatchMeta> }
 #[derive(Default)]
 pub(crate) struct Producers(BTreeMap<i64,Producer>);
 impl Producers {
+    /// The sequence this producer must send next at `epoch`. `None` when the
+    /// epoch is stale — the retained log already carries a newer epoch for
+    /// this producer, so the caller must reject the batch.
+    pub(crate) fn expected(&self, producer: i64, epoch: i16) -> Option<i32> {
+        match self.0.get(&producer) {
+            None => Some(0),
+            Some(state) if state.epoch == epoch => Some(state.next),
+            Some(_) => None,
+        }
+    }
+
     pub fn record(&mut self, meta: &BatchMeta) {
         if meta.producer<0 || meta.sequence<0 || meta.control.is_some() {return;}
         let state=self.0.entry(meta.producer).or_default();
