@@ -36,7 +36,12 @@ use xkafka_protocol::{
     encode_raft_message, encode_raft_response, encode_isr_report, encode_isr_report_response,
     encode_request_header, encode_response, encode_simple_error,
     frame, supported_apis, FetchPartition, FetchRequest, FetchTopic, ProducePartition, ProduceRequest,
-    ProduceTopic, RaftMessage, RequestHeader, SimpleErrorResponse, ADD_OFFSETS_TO_TXN,
+    ProduceTopic, RaftMessage, RequestHeader, SimpleErrorResponse,
+    decode_sasl_authenticate_request, decode_sasl_authenticate_response,
+    decode_sasl_handshake_request, encode_sasl_authenticate_response, encode_sasl_handshake_response,
+    SaslAuthenticateResponse, SaslHandshakeResponse, SASL_AUTHENTICATE, SASL_HANDSHAKE,
+    SASL_AUTHENTICATION_FAILED, UNKNOWN_SASL_MECHANISM,
+    ADD_OFFSETS_TO_TXN,
     ADD_PARTITIONS_TO_TXN, ALTER_CONFIGS, API_VERSIONS, CREATE_PARTITIONS, CREATE_TOPICS, DELETE_TOPICS, DESCRIBE_CONFIGS,
     DESCRIBE_GROUPS, END_TXN, FETCH, FIND_COORDINATOR, HEARTBEAT,
     INIT_PRODUCER_ID, INVALID_REQUEST, ISR_REPORT, JOIN_GROUP, LEAVE_GROUP, LIST_GROUPS, LIST_OFFSETS, METADATA, NONE,
@@ -114,6 +119,12 @@ pub struct BrokerConfig {
     /// Optional HTTP port serving Prometheus text metrics at `/metrics`.
     /// None (the default) keeps the broker protocol-only.
     pub metrics_port: Option<u16>,
+    /// SASL/PLAIN user table. Empty (the default) disables authentication:
+    /// every connection is accepted as before. Non-empty gates client
+    /// connections behind a SASL handshake + authenticate exchange, while
+    /// inter-broker traffic (Raft, ISR reports, replica fetches) stays
+    /// exempt — same posture as Kafka's PLAINTEXT inter-broker listener.
+    pub sasl_plain_users: Vec<(String, String)>,
     /// How long an in-sync replica may stay behind the leader's end offset
     /// before the leader reports it as lagging and the controller removes it
     /// from the ISR. This catches replicas whose process is alive (Raft
@@ -161,6 +172,7 @@ impl BrokerConfig {
             offsets_topic_partitions: 8,
             snapshot_interval: 1000,
             metrics_port: None,
+            sasl_plain_users: Vec::new(),
             segment_max_bytes: 1024 * 1024 * 1024,
             persistence_mode: xkafka_storage::PersistenceMode::Durable,
             msync_interval_ms: 20,
@@ -259,9 +271,10 @@ impl Broker {
         let accept_notify = notify.clone();
         let accept_tasks = tasks.clone();
         let accept_inflight = inflight.clone();
+        let sasl_users: Arc<Vec<(String, String)>> = Arc::new(config.sasl_plain_users.clone());
         let tick_ms = config.tick_ms.max(10);
         tasks.lock().await.push(tokio::spawn(async move {
-            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight).await;
+            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone()).await;
         }));
         let replica_node=node.clone();let replica_io=broker.io.clone();let replica_stop=stop.clone();
         let replica_conns=Arc::new(ReplicaConnections::new());
@@ -349,6 +362,7 @@ async fn accept_loop(
     notify: Arc<Notify>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     inflight: Arc<Mutex<BTreeSet<i32>>>,
+    sasl_users: Arc<Vec<(String, String)>>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -363,8 +377,9 @@ async fn accept_loop(
                 let stop = stop.clone();
                 let notify = notify.clone();
                 let inflight = inflight.clone();
+                let sasl_users = sasl_users.clone();
                 let handle = tokio::spawn(async move {
-                    let _ = serve(stream, node, io, stop, notify, inflight).await;
+                    let _ = serve(stream, node, io, stop, notify, inflight, sasl_users).await;
                 });
                 tasks.lock().await.push(handle);
             }
@@ -622,7 +637,19 @@ async fn serve(
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
     inflight: Arc<Mutex<BTreeSet<i32>>>,
+    sasl_users: Arc<Vec<(String, String)>>,
 ) -> Result<(), BrokerError> {
+    // SASL gate: an empty user table disables authentication entirely (the
+    // passthrough default every existing test relies on). Non-empty gates
+    // client connections; the first frame classifies inter-broker traffic
+    // (Raft frames, ISR reports, replica fetches with replica_id >= 0),
+    // which is exempt — same trust posture as Kafka's PLAINTEXT
+    // inter-broker listener. The table is captured at accept time, so the
+    // gate never touches the Node mutex (the data plane must stay
+    // independent of it — see ordinary_produce_bypasses_node_mutex).
+    let sasl_users = &sasl_users[..];
+    let mut authenticated = sasl_users.is_empty();
+    let mut classified = false;
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -636,6 +663,83 @@ async fn serve(
             eprintln!("xkafka-broker closing connection: bad request header");
             break;
         };
+        let body = &frame[consumed..];
+        if !classified && !authenticated {
+            classified = true;
+            if header.api_key == RAFT || header.api_key == ISR_REPORT {
+                authenticated = true;
+            } else if header.api_key == FETCH
+                && decode_fetch_request(body).is_ok_and(|req| req.replica_id >= 0)
+            {
+                authenticated = true;
+            }
+        }
+        if !authenticated {
+            match header.api_key {
+                API_VERSIONS => { /* served below; discovery stays open */ }
+                SASL_HANDSHAKE => {
+                    let response = match decode_sasl_handshake_request(header.api_version, body) {
+                        Ok(req) => {
+                            let code = if req.mechanism == "PLAIN" { NONE } else { UNKNOWN_SASL_MECHANISM };
+                            encode_sasl_handshake_response(
+                                header.api_version,
+                                &SaslHandshakeResponse { error_code: code, mechanisms: vec!["PLAIN".into()] },
+                            )
+                        }
+                        Err(_) => break,
+                    };
+                    match response {
+                        Ok(bytes) => {
+                            if write_response(&mut stream, header.api_key, header.api_version,
+                                header.correlation_id, &bytes).await.is_err() { break; }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                SASL_AUTHENTICATE => {
+                    let response = match decode_sasl_authenticate_request(header.api_version, body) {
+                        Ok(req) => {
+                            let ok = sasl_plain_ok(&sasl_users, &req.auth_bytes);
+                            let (code, message) = if ok {
+                                (NONE, None)
+                            } else {
+                                (SASL_AUTHENTICATION_FAILED, Some("authentication failed".to_string()))
+                            };
+                            encode_sasl_authenticate_response(
+                                header.api_version,
+                                &SaslAuthenticateResponse {
+                                    error_code: code,
+                                    error_message: message,
+                                    session_lifetime_ms: 0,
+                                },
+                            )
+                        }
+                        Err(_) => break,
+                    };
+                    match response {
+                        Ok(bytes) => {
+                            if write_response(&mut stream, header.api_key, header.api_version,
+                                header.correlation_id, &bytes).await.is_err() { break; }
+                            if let Ok(resp) = decode_sasl_authenticate_response(header.api_version, &bytes) {
+                                if resp.error_code == NONE {
+                                    authenticated = true;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "xkafka-broker closing unauthenticated connection api={}",
+                        header.api_key
+                    );
+                    break;
+                }
+            }
+        }
         if !version_ok(header.api_key, header.api_version) && header.api_key != API_VERSIONS {
             eprintln!(
                 "xkafka-broker closing connection api={} version={}",
@@ -643,7 +747,6 @@ async fn serve(
             );
             break;
         }
-        let body = &frame[consumed..];
         if io.halted() { break; }
         if header.api_key == PRODUCE && header.api_version == V_PRODUCE {
             let Ok(req) = decode_produce_request(body) else { break; };
@@ -856,6 +959,28 @@ fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Act
         },
         _ => Action::Close,
     }
+}
+
+/// Constant-time byte equality for SASL credential checks.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// PLAIN auth bytes: `authzid \0 authcid \0 passwd [\0]` (authzid ignored).
+/// Every table entry is compared (no early exit) to avoid leaking which
+/// prefix matched.
+fn sasl_plain_ok(users: &[(String, String)], auth_bytes: &[u8]) -> bool {
+    let mut parts = auth_bytes.splitn(3, |byte| *byte == 0);
+    let _authzid = parts.next();
+    let (Some(user), Some(pass)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let pass = pass.strip_suffix(b"\0").unwrap_or(pass);
+    let mut ok = false;
+    for (name, secret) in users {
+        ok |= ct_eq(name.as_bytes(), user) & ct_eq(secret.as_bytes(), pass);
+    }
+    ok
 }
 
 fn version_ok(api: i16, version: i16) -> bool {

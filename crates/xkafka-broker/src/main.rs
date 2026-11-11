@@ -17,9 +17,12 @@ async fn main() {
                 config.election_ticks = need(&mut args, "--election-ticks").parse().expect("election ticks")
             }
             "--voter" => config.voters.push(parse_voter(&need(&mut args, "--voter"))),
+            "--sasl-plain-users" => {
+                config.sasl_plain_users = parse_users(&need(&mut args, "--sasl-plain-users"))
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N"
+                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2"
                 );
                 return;
             }
@@ -44,4 +47,16 @@ fn parse_voter(text: &str) -> Voter {
         host: host.to_string(),
         port: port.parse().expect("voter port"),
     }
+}
+
+fn parse_users(text: &str) -> Vec<(String, String)> {
+    text.split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (user, pass) = entry
+                .split_once(':')
+                .unwrap_or_else(|| panic!("sasl user form is user:pass, got {entry}"));
+            (user.to_string(), pass.to_string())
+        })
+        .collect()
 }

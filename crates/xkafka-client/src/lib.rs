@@ -12,6 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use xkafka_protocol::{
     decode_add_partitions_response, decode_api_versions_response, decode_create_topics_response,
+    decode_sasl_authenticate_response, decode_sasl_handshake_response,
+    encode_sasl_authenticate_request, encode_sasl_handshake_request, SaslAuthenticateRequest,
+    SaslHandshakeRequest, SASL_AUTHENTICATE, SASL_HANDSHAKE,
     decode_fetch_response, decode_find_coordinator_response,
     decode_heartbeat_response, decode_init_producer_id_response, decode_join_group_response,
     decode_list_offsets_response, decode_metadata_response, decode_offset_commit_response,
@@ -87,6 +90,45 @@ impl Client {
             stream,
             correlation: 1,
         })
+    }
+
+    /// Connect and authenticate with SASL/PLAIN; fails fast if the broker
+    /// rejects the handshake or the credentials.
+    pub async fn connect_with_sasl(addr: &str, username: &str, password: &str) -> Result<Self> {
+        let mut client = Self::connect(addr).await?;
+        client.sasl_plain(username, password).await?;
+        Ok(client)
+    }
+
+    /// SASL/PLAIN exchange over an existing connection: handshake, then
+    /// authenticate with `\0user\0password` auth bytes.
+    pub async fn sasl_plain(&mut self, username: &str, password: &str) -> Result<()> {
+        let handshake = encode_sasl_handshake_request(
+            1,
+            &SaslHandshakeRequest { mechanism: "PLAIN".into() },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self.call(SASL_HANDSHAKE, 1, &handshake).await?;
+        let resp = decode_sasl_handshake_response(1, &raw).map_err(|e| err(e.to_string()))?;
+        if resp.error_code != NONE {
+            return Err(err(format!("sasl handshake error {}", resp.error_code)));
+        }
+        let mut auth_bytes = Vec::new();
+        auth_bytes.push(0);
+        auth_bytes.extend_from_slice(username.as_bytes());
+        auth_bytes.push(0);
+        auth_bytes.extend_from_slice(password.as_bytes());
+        let auth = encode_sasl_authenticate_request(
+            1,
+            &SaslAuthenticateRequest { auth_bytes },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self.call(SASL_AUTHENTICATE, 1, &auth).await?;
+        let resp = decode_sasl_authenticate_response(1, &raw).map_err(|e| err(e.to_string()))?;
+        if resp.error_code != NONE {
+            return Err(err(resp.error_message.unwrap_or_else(|| format!("sasl error {}", resp.error_code))));
+        }
+        Ok(())
     }
 
     pub fn addr(&self) -> &str {
