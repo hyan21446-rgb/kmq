@@ -167,6 +167,10 @@ pub struct Log {
     snapshot_flushed: usize,
     /// Monotonic clock of the last compaction pass; `None` until the first.
     last_compact_ms: Option<u64>,
+    /// First offset not yet compacted (-1 = never). In memory only: after a
+    /// restart the first pass is simply a full sweep, which is correct and
+    /// costs the same order as the recovery scan.
+    clean_offset: i64,
 }
 
 /// Minimum spacing between compaction passes on the same log — the sweep
@@ -359,6 +363,7 @@ impl Log {
             txn_snapshot,
             snapshot_flushed,
             last_compact_ms: None,
+            clean_offset: -1,
         })
     }
 
@@ -703,10 +708,13 @@ impl Log {
     /// compacted one, both valid log prefixes, so a rerun just recompacts.
     /// Throttled internally: at most one pass per `COMPACT_INTERVAL_MS`.
     pub fn compact(&mut self) -> Result<bool> {
-        self.compact_at(u64::MAX)
+        self.compact_at(u64::MAX, 0)
     }
 
-    pub fn compact_at(&mut self, now_ms: u64) -> Result<bool> {
+    /// `delete_retention_ms` bounds how long a tombstone (keyed record with
+    /// a null value) is kept after its batch timestamp before it is dropped
+    /// physically.
+    pub fn compact_at(&mut self, now_ms: u64, delete_retention_ms: u64) -> Result<bool> {
         if self.segments.len() < 2 {
             return Ok(false);
         }
@@ -715,10 +723,38 @@ impl Log {
         }
         self.last_compact_ms = Some(now_ms);
         let sealed_len = self.segments.len() - 1;
+        let horizon = i64::try_from(now_ms.saturating_sub(delete_retention_ms)).unwrap_or(i64::MAX);
+        // Generational scope: segments at or past the clean point. The clean
+        // prefix is not read at all in a steady pass, so cost tracks the
+        // bytes written since the last pass instead of the log size.
+        let mut first = self
+            .segments
+            .iter()
+            .position(|segment| segment.base_offset >= self.clean_offset)
+            .unwrap_or(sealed_len)
+            .min(sealed_len);
+        if first > 0 {
+            let clean_bytes: u64 = self.segments[..first].iter().map(|segment| segment.len).sum();
+            let dirty_bytes: u64 = self.segments[first..sealed_len].iter().map(|segment| segment.len).sum();
+            // Space-amplification bound: once the clean prefix dwarfs the
+            // dirty suffix, resweep everything to shed superseded records.
+            if clean_bytes > 4 * dirty_bytes {
+                first = 0;
+            } else if self.scope_has_expired_tombstone(first, sealed_len, horizon) {
+                // Dropping a tombstone must not resurrect the older values
+                // still living in the clean prefix: the same pass has to
+                // clear them, so upgrade to a full sweep.
+                first = 0;
+            }
+        }
+        let scope_end = self.segments[first..sealed_len]
+            .last()
+            .map(|segment| segment.next_offset)
+            .unwrap_or(self.clean_offset);
         // Pass 1 — record level: the latest offset of every key.
         let mut latest: BTreeMap<Vec<u8>, i64> = BTreeMap::new();
         let mut keyed = false;
-        for segment in &self.segments[..sealed_len] {
+        for segment in &self.segments[first..sealed_len] {
             for meta in &segment.index {
                 let raw = read_batch(&segment.file, meta.position, meta.len as usize)?;
                 if let Ok(batches) = decode_batches(&raw) {
@@ -732,22 +768,30 @@ impl Log {
             }
         }
         if !keyed {
+            self.clean_offset = scope_end;
             return Ok(false);
         }
         // Pass 2 — batch level: keep a batch when any of its records is the
         // surviving one for its key (batch granularity keeps bytes verbatim).
-        // `source` holds the original (segment, entry) so pass 3 can read the
-        // bytes before the rewritten position overwrites the metadata.
+        // A surviving tombstone past the retention horizon dies physically.
         let mut kept: Vec<(usize, usize, u64)> = Vec::new(); // (segment, entry, new position)
         let mut position = 0u64;
-        for (segment_index, segment) in self.segments[..sealed_len].iter().enumerate() {
+        for (segment_index, segment) in self.segments[first..sealed_len].iter().enumerate() {
             for (entry, meta) in segment.index.iter().enumerate() {
                 let raw = read_batch(&segment.file, meta.position, meta.len as usize)?;
                 let survives = decode_batches(&raw).is_ok_and(|batches| {
+                    let expired_tombstone = batches[0].max_timestamp < horizon;
                     batches[0].records.iter().any(|record| match &record.key {
                         // Keyless records and control/txn batches always stay.
                         None => true,
-                        Some(key) => latest.get(key).is_none_or(|&at| at == meta.base + record.offset_delta as i64),
+                        Some(key) => match latest.get(key) {
+                            None => false,
+                            Some(&at) => {
+                                let offset = meta.base + record.offset_delta as i64;
+                                at == offset
+                                    && !(record.value.is_none() && expired_tombstone)
+                            }
+                        },
                     })
                 });
                 if !survives {
@@ -757,49 +801,52 @@ impl Log {
                 position = position.checked_add(meta.len).expect("compaction position overflow");
             }
         }
-        let sealed_entries: usize = self.segments[..sealed_len].iter().map(|s| s.index.len()).sum();
-        if kept.len() == sealed_entries {
-            return Ok(false); // nothing superseded — no rewrite churn
+        let scope_entries: usize = self.segments[first..sealed_len].iter().map(|s| s.index.len()).sum();
+        if kept.len() == scope_entries {
+            // Nothing superseded this generation — the scope is now clean.
+            self.clean_offset = scope_end;
+            return Ok(false);
         }
-        // Pass 3 — write the survivors to a sibling, then swap atomically.
-        let first = &self.segments[0];
-        let final_path = first.path.clone();
-        let tmp_path = first.path.with_extension("log.tmp");
+        // Pass 3 — write the survivors to a sibling of the first participating
+        // segment, then swap atomically.
+        let first_seg_path = self.segments[first].path.clone();
+        let tmp_path = first_seg_path.with_extension("log.tmp");
         let mut out = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
         for &(segment_index, entry, _) in &kept {
-            let meta = &self.segments[segment_index].index[entry];
-            let raw = read_batch(&self.segments[segment_index].file, meta.position, meta.len as usize)?;
+            let meta = &self.segments[first + segment_index].index[entry];
+            let raw = read_batch(&self.segments[first + segment_index].file, meta.position, meta.len as usize)?;
             out.write_all(&raw)?;
         }
         out.sync_data()?;
         drop(out);
         // Drop the stale index caches (they encode the old layout), remove the
         // superseded segments, and rename the rewrite over the first name.
-        let replaced: Vec<PathBuf> = self.segments[..sealed_len].iter().map(|s| s.path.clone()).collect();
+        let replaced: Vec<PathBuf> = self.segments[first..sealed_len].iter().map(|s| s.path.clone()).collect();
         for path in &replaced {
             let _ = fs::remove_file(path.with_extension("index"));
         }
         for path in &replaced[1..] {
             let _ = fs::remove_file(path);
         }
-        fs::rename(&tmp_path, &final_path)?;
+        fs::rename(&tmp_path, &first_seg_path)?;
         self.directory_dirty = true;
-        // Rebuild the compacted head segment in memory.
-        let file = OpenOptions::new().read(true).write(true).open(&final_path)?;
+        // Rebuild the compacted segment in memory.
+        let base_offset = self.segments[first].base_offset;
+        let file = OpenOptions::new().read(true).write(true).open(&first_seg_path)?;
         let index: Vec<BatchMeta> = kept
             .iter()
             .map(|&(segment_index, entry, position)| {
-                let mut meta = self.segments[segment_index].index[entry].clone();
+                let mut meta = self.segments[first + segment_index].index[entry].clone();
                 meta.position = position;
                 meta
             })
             .collect();
         let len = index.last().map(|meta| meta.position + meta.len).unwrap_or(0);
-        let next_offset = index.last().map(|meta| meta.end).unwrap_or(first.base_offset);
+        let next_offset = index.last().map(|meta| meta.end).unwrap_or(base_offset);
         let head = Segment {
-            base_offset: first.base_offset,
+            base_offset,
             next_offset,
-            path: final_path,
+            path: first_seg_path,
             file,
             len,
             index,
@@ -808,7 +855,8 @@ impl Log {
             map: None,
             sync_from: len,
         };
-        self.segments.splice(..sealed_len, [head]);
+        self.segments.splice(first..sealed_len, [head]);
+        self.clean_offset = scope_end;
         // Derived state is rebuilt from the surviving metadata: txn events,
         // producer epochs/sequences, snapshot.
         self.txns = crate::txn_index::TxnIndex::default();
@@ -824,6 +872,32 @@ impl Log {
         self.rewrite_txn_snapshot();
         self.flush()?;
         Ok(true)
+    }
+
+    /// Whether any tombstone inside the dirty suffix is past the retention
+    /// horizon (used only to decide a full-sweep upgrade).
+    fn scope_has_expired_tombstone(&self, first: usize, sealed_len: usize, horizon: i64) -> bool {
+        for segment in &self.segments[first..sealed_len] {
+            for meta in &segment.index {
+                let Ok(raw) = read_batch(&segment.file, meta.position, meta.len as usize) else {
+                    continue;
+                };
+                let Ok(batches) = decode_batches(&raw) else {
+                    continue;
+                };
+                if batches[0].max_timestamp >= horizon {
+                    continue;
+                }
+                if batches[0]
+                    .records
+                    .iter()
+                    .any(|record| record.key.is_some() && record.value.is_none())
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Appends not-yet-persisted transaction events to the snapshot. The
@@ -1270,6 +1344,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn keyed_tombstone(key: &[u8]) -> Vec<u8> {
+        encode_batch(&RecordBatch::new(vec![Record {
+            timestamp_delta: 0,
+            offset_delta: 0,
+            key: Some(key.to_vec()),
+            value: None,
+            headers: Vec::new(),
+        }]))
+        .unwrap()
+    }
+
     fn keyed_batch(key: &[u8], value: &[u8]) -> Vec<u8> {
         encode_batch(&RecordBatch::new(vec![Record {
             timestamp_delta: 0,
@@ -1279,6 +1364,168 @@ mod tests {
             headers: Vec::new(),
         }]))
         .unwrap()
+    }
+
+    #[test]
+    fn compaction_only_rescans_the_dirty_segments() {
+        let dir = std::env::temp_dir().join(format!("xk-compact-gen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 60).unwrap();
+        log.append(&keyed_batch(b"a", b"a1"), 0).unwrap();
+        log.append(&keyed_batch(b"b", b"b1"), 0).unwrap();
+        log.append(&keyed_batch(b"a", b"a2"), 0).unwrap();
+        log.append(&keyed_batch(b"c", b"c1"), 0).unwrap();
+        log.compact_at(0, u64::MAX).unwrap();
+        let head_path = log.segments[0].path.clone();
+        let head_len = log.segments[0].len;
+        // A fresh dirty suffix: c1 superseded by c2, a superseded again by a3.
+        log.append(&keyed_batch(b"c", b"c2"), 0).unwrap();
+        log.append(&keyed_batch(b"a", b"a3"), 0).unwrap();
+        log.append(&keyed_batch(b"d", b"d1"), 0).unwrap();
+        log.compact_at(1_000_000, u64::MAX).unwrap();
+        assert_eq!(log.segments[0].path, head_path, "the clean head keeps its file");
+        assert_eq!(log.segments[0].len, head_len, "the clean head was not rewritten");
+        log.set_high_watermark(log.leo()).unwrap();
+        let read = log.read(log.log_start(), 4096, log.high_watermark()).unwrap();
+        let mut pairs = Vec::new();
+        for batch in decode_batches(&read.records).unwrap() {
+            for record in batch.records {
+                pairs.push((record.key.clone().unwrap_or_default(), record.value.clone()));
+            }
+        }
+        assert_eq!(
+            pairs,
+            vec![
+                (b"b".to_vec(), Some(b"b1".to_vec())),
+                (b"a".to_vec(), Some(b"a2".to_vec())), // kept: the head did not participate
+                (b"c".to_vec(), Some(b"c2".to_vec())),
+                (b"a".to_vec(), Some(b"a3".to_vec())),
+                (b"d".to_vec(), Some(b"d1".to_vec())),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_tombstones_are_physically_dropped() {
+        let dir = std::env::temp_dir().join(format!("xk-compact-exp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 60).unwrap();
+        log.append(&keyed_batch(b"a", b"v1"), 0).unwrap();
+        log.append(&keyed_tombstone(b"a"), 0).unwrap();
+        log.append(&keyed_batch(b"b", b"b1"), 0).unwrap();
+        log.append(&keyed_batch(b"x", b"x1"), 0).unwrap();
+        // A far-future clock against a 1ms retention: the tombstone is expired.
+        log.compact_at(10_000_000_000_000, 1).unwrap();
+        log.set_high_watermark(log.leo()).unwrap();
+        let read = log.read(log.log_start(), 4096, log.high_watermark()).unwrap();
+        let mut keys = Vec::new();
+        for batch in decode_batches(&read.records).unwrap() {
+            for record in batch.records {
+                keys.push(record.key.clone().unwrap_or_default());
+            }
+        }
+        assert_eq!(keys, vec![b"b".to_vec(), b"x".to_vec()], "the tombstone and its value are both gone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_tombstones_survive_compaction() {
+        let dir = std::env::temp_dir().join(format!("xk-compact-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 60).unwrap();
+        log.append(&keyed_batch(b"a", b"v1"), 0).unwrap();
+        log.append(&keyed_tombstone(b"a"), 0).unwrap();
+        log.append(&keyed_batch(b"b", b"b1"), 0).unwrap();
+        log.append(&keyed_batch(b"x", b"x1"), 0).unwrap();
+        log.compact_at(0, u64::MAX).unwrap();
+        log.set_high_watermark(log.leo()).unwrap();
+        let read = log.read(log.log_start(), 4096, log.high_watermark()).unwrap();
+        let mut pairs = Vec::new();
+        for batch in decode_batches(&read.records).unwrap() {
+            for record in batch.records {
+                pairs.push((record.key.clone().unwrap_or_default(), record.value.clone()));
+            }
+        }
+        assert_eq!(
+            pairs,
+            vec![
+                (b"a".to_vec(), None), // the fresh tombstone keeps shading the deleted value
+                (b"b".to_vec(), Some(b"b1".to_vec())),
+                (b"x".to_vec(), Some(b"x1".to_vec())),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tombstone_expiry_upgrades_to_a_full_sweep() {
+        let dir = std::env::temp_dir().join(format!("xk-compact-res-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 60).unwrap();
+        log.append(&keyed_batch(b"a", b"v1"), 0).unwrap();
+        log.append(&keyed_batch(b"b", b"b1"), 0).unwrap();
+        log.append(&keyed_batch(b"x", b"x1"), 0).unwrap();
+        log.compact_at(0, u64::MAX).unwrap();
+        // Round 2: only the tombstone batch is dirty; deleting it without
+        // touching the clean head would resurrect a=v1.
+        log.append(&keyed_tombstone(b"a"), 0).unwrap();
+        log.append(&keyed_batch(b"y", b"y1"), 0).unwrap();
+        log.compact_at(10_000_000_000_000, 1).unwrap();
+        log.set_high_watermark(log.leo()).unwrap();
+        let read = log.read(log.log_start(), 4096, log.high_watermark()).unwrap();
+        let mut keys = Vec::new();
+        for batch in decode_batches(&read.records).unwrap() {
+            for record in batch.records {
+                keys.push(record.key.clone().unwrap_or_default());
+            }
+        }
+        assert_eq!(keys, vec![b"b".to_vec(), b"x".to_vec(), b"y".to_vec()], "a is fully gone — no resurrection");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_dirty_ratio_upgrades_to_a_full_sweep() {
+        let dir = std::env::temp_dir().join(format!("xk-compact-ratio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = Log::open(&dir, 60).unwrap();
+        // Small-valued a batches plus fat b..g batches. The first pass merges
+        // the sealed prefix (a=v0 superseded) into one ~1097-byte head; the
+        // dirty suffix that follows is two small segments (h = 70B, a=v2 =
+        // 71B) = 141 bytes — 1097 > 4 x 141 forces the full sweep, which
+        // sheds a=v1 out of the clean head.
+        let fat = [7u8; 100];
+        log.append(&keyed_batch(b"a", b"v0"), 0).unwrap();
+        log.append(&keyed_batch(b"a", b"v1"), 0).unwrap();
+        for key in [b"b", b"c", b"d", b"e", b"f", b"g"] {
+            log.append(&keyed_batch(key, &fat), 0).unwrap();
+        }
+        log.append(&keyed_batch(b"h", b"1"), 0).unwrap(); // stays active after round 1
+        log.compact_at(0, u64::MAX).unwrap();
+        assert_eq!(log.segments.len(), 2, "head + the active h batch");
+        // a=v2 rolls h out and then x rolls a=v2 into the sealed suffix.
+        log.append(&keyed_batch(b"a", b"v2"), 0).unwrap();
+        log.append(&keyed_batch(b"x", b"1"), 0).unwrap();
+        log.compact_at(1_000_000, u64::MAX).unwrap();
+        log.set_high_watermark(log.leo()).unwrap();
+        let read = log.read(log.log_start(), 8192, log.high_watermark()).unwrap();
+        let mut values = Vec::new();
+        let mut saw_x = false;
+        for batch in decode_batches(&read.records).unwrap() {
+            for record in batch.records {
+                if let Some(key) = record.key.as_deref() {
+                    if key == b"a" {
+                        values.push(record.value.clone().unwrap_or_default());
+                    }
+                    if key == b"x" {
+                        saw_x = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(values, vec![b"v2".to_vec()], "the full sweep dropped a=v1 out of the clean head");
+        assert!(saw_x, "the newest batch survived the sweep");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
