@@ -41,6 +41,25 @@ mod tests {
     }
 
     #[test]
+    fn describe_cluster_roundtrip() {
+        let req = DescribeClusterRequest { include_cluster_authorized_operations: false };
+        let body = roundtrip_frame(DESCRIBE_CLUSTER, 0, &encode_describe_cluster_request(0, &req).unwrap());
+        assert_eq!(decode_describe_cluster_request(0, &body).unwrap(), req);
+        let resp = DescribeClusterResponse {
+            throttle_ms: 0,
+            error_code: NONE,
+            error_message: None,
+            endpoint_type: 1,
+            controller_id: 2,
+            brokers: vec![DescribeClusterBroker { broker_id: 2, host: "127.0.0.1".into(), port: 9092 }],
+            cluster_authorized_operations: 0,
+        };
+        let encoded = encode_describe_cluster_response(0, &resp).unwrap();
+        assert_eq!(decode_describe_cluster_response(0, &encoded).unwrap(), resp);
+        assert!(broker_api_versions().api_keys.iter().any(|(key, _, _)| *key == DESCRIBE_CLUSTER));
+    }
+
+    #[test]
     fn delete_records_roundtrip() {
         let req = DeleteRecordsRequest {
             topics: vec![DeleteRecordsTopic {

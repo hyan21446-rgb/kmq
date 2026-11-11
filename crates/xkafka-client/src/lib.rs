@@ -17,6 +17,8 @@ use xkafka_protocol::{
     SaslHandshakeRequest, SASL_AUTHENTICATE, SASL_HANDSHAKE,
     decode_delete_records_response, encode_delete_records_request,
     DeleteRecordsRequest, DeleteRecordsTopic, DeleteRecordsPartition, DELETE_RECORDS,
+    encode_describe_cluster_request, decode_describe_cluster_response,
+    DescribeClusterRequest, DESCRIBE_CLUSTER,
     decode_fetch_response, decode_find_coordinator_response,
     decode_heartbeat_response, decode_init_producer_id_response, decode_join_group_response,
     decode_list_offsets_response, decode_metadata_response, decode_offset_commit_response,
@@ -152,6 +154,30 @@ impl Client {
             return Err(err(format!("api versions error {}", resp.error_code)));
         }
         Ok(resp.api_keys)
+    }
+
+    /// DescribeCluster: the live controller id and every configured broker
+    /// endpoint — the bootstrap view.
+    pub async fn describe_cluster(
+        &mut self,
+    ) -> Result<(i32, Vec<(i32, String, i32)>)> {
+        let body = encode_describe_cluster_request(
+            0,
+            &DescribeClusterRequest { include_cluster_authorized_operations: false },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self.call(DESCRIBE_CLUSTER, 0, &body).await?;
+        let resp = decode_describe_cluster_response(0, &raw).map_err(|e| err(e.to_string()))?;
+        if resp.error_code != NONE {
+            return Err(err(format!("describe cluster error {}", resp.error_code)));
+        }
+        Ok((
+            resp.controller_id,
+            resp.brokers
+                .into_iter()
+                .map(|broker| (broker.broker_id, broker.host, broker.port))
+                .collect(),
+        ))
     }
 
     /// DeleteRecords: drop the partition prefix up to `offset`; returns the

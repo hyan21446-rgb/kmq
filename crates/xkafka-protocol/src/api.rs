@@ -32,6 +32,7 @@ pub const END_QUORUM_EPOCH: i16 = 54;
 pub const RAFT: i16 = 102;
 /// xkafka partition-leader ISR report. Not a Kafka client API.
 pub const ISR_REPORT: i16 = 103;
+pub const DESCRIBE_CLUSTER: i16 = 60;
 
 pub const V_PRODUCE: i16 = 9;
 pub const V_FETCH: i16 = 12;
@@ -65,6 +66,7 @@ pub const V_BEGIN_QUORUM_EPOCH: i16 = 0;
 pub const V_END_QUORUM_EPOCH: i16 = 0;
 pub const V_RAFT: i16 = 0;
 pub const V_ISR_REPORT: i16 = 0;
+pub const V_DESCRIBE_CLUSTER: i16 = 0;
 
 pub const NONE: i16 = 0;
 pub const UNKNOWN_SASL_MECHANISM: i16 = 33;
@@ -136,6 +138,7 @@ pub fn supported_apis() -> Vec<(i16, i16, i16)> {
         (TXN_OFFSET_COMMIT, V_TXN_OFFSET_COMMIT, V_TXN_OFFSET_COMMIT),
         (RAFT, V_RAFT, V_RAFT),
         (ISR_REPORT, V_ISR_REPORT, V_ISR_REPORT),
+        (DESCRIBE_CLUSTER, V_DESCRIBE_CLUSTER, V_DESCRIBE_CLUSTER),
     ]
 }
 

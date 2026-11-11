@@ -28,6 +28,8 @@ use xkafka_protocol::{
     encode_alter_configs_response, encode_create_partitions_response,
     encode_describe_configs_response, encode_describe_groups_response,
     encode_delete_records_response, decode_delete_records_response,
+    encode_describe_cluster_response, decode_describe_cluster_response, DescribeClusterResponse,
+    DescribeClusterBroker, DESCRIBE_CLUSTER,
     DeleteRecordsRequest, DeleteRecordsResponse, DeleteRecordsResponsePartition,
     DeleteRecordsResponseTopic, DeleteRecordsTopic, DeleteRecordsPartition,
     encode_fetch_response, encode_find_coordinator_response,
@@ -901,6 +903,35 @@ impl Node {
             results.push(DeleteTopicsResult { name: name.clone(), error_code: error });
         }
         encode_delete_topics_response(&results)
+    }
+
+    /// DescribeCluster v0: the bootstrap view real clients expect — the
+    /// live controller id and every configured broker endpoint. The broker
+    /// list is the same source Metadata reports, so the two APIs can never
+    /// disagree.
+    pub(crate) fn describe_cluster(&self) -> Vec<u8> {
+        let brokers = self
+            .metadata_brokers()
+            .into_iter()
+            .map(|broker| DescribeClusterBroker {
+                broker_id: broker.node_id,
+                host: broker.host,
+                port: broker.port,
+            })
+            .collect();
+        encode_describe_cluster_response(
+            0,
+            &DescribeClusterResponse {
+                throttle_ms: 0,
+                error_code: NONE,
+                error_message: None,
+                endpoint_type: 1,
+                controller_id: self.raft.leader_id().unwrap_or(-1),
+                brokers,
+                cluster_authorized_operations: 0,
+            },
+        )
+        .expect("describe cluster v0 encode")
     }
 
     /// DeleteRecords v0: drop each partition's prefix up to the requested
@@ -4227,6 +4258,19 @@ mod tests {
         batch.base_sequence = sequence;
         batch.attributes = 0x10;
         encode_batch(&batch).unwrap()
+    }
+
+    #[test]
+    fn describe_cluster_reports_the_controller_and_brokers() {
+        let dir = scratch("describe-cluster");
+        let mut node = Node::open(&crate::BrokerConfig::new(1, &dir), 1).unwrap();
+        let body = node.describe_cluster();
+        let resp = decode_describe_cluster_response(0, &body).unwrap();
+        assert_eq!(resp.error_code, NONE);
+        assert_eq!(resp.controller_id, 1, "single-node cluster leads itself");
+        assert_eq!(resp.brokers.len(), 1);
+        assert_eq!(resp.brokers[0].broker_id, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

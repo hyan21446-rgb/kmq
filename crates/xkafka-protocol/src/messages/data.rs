@@ -71,6 +71,92 @@ pub struct DeleteRecordsResponse {
 }
 
 /// DeleteRecords (api 21, v0 — not flexible).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeClusterRequest {
+    pub include_cluster_authorized_operations: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeClusterBroker {
+    pub broker_id: i32,
+    pub host: String,
+    pub port: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeClusterResponse {
+    pub throttle_ms: i32,
+    pub error_code: i16,
+    pub error_message: Option<String>,
+    pub endpoint_type: i8,
+    pub controller_id: i32,
+    pub brokers: Vec<DescribeClusterBroker>,
+    pub cluster_authorized_operations: i32,
+}
+
+/// DescribeCluster (api 60, v0 — not flexible).
+pub fn encode_describe_cluster_request(version: i16, req: &DescribeClusterRequest) -> Result<Vec<u8>> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_bool(&mut out, req.include_cluster_authorized_operations);
+    Ok(out)
+}
+
+pub fn decode_describe_cluster_request(version: i16, buf: &[u8]) -> Result<DescribeClusterRequest> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let include_cluster_authorized_operations = dec.read_bool()?;
+    finish(&dec)?;
+    Ok(DescribeClusterRequest { include_cluster_authorized_operations })
+}
+
+pub fn encode_describe_cluster_response(version: i16, resp: &DescribeClusterResponse) -> Result<Vec<u8>> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_i32(&mut out, resp.throttle_ms);
+    write_i16(&mut out, resp.error_code);
+    write_nullable_string(&mut out, resp.error_message.as_deref());
+    write_i8(&mut out, resp.endpoint_type);
+    write_i32(&mut out, resp.controller_id);
+    write_array_len(&mut out, resp.brokers.len());
+    for broker in &resp.brokers {
+        write_i32(&mut out, broker.broker_id);
+        write_string(&mut out, &broker.host);
+        write_i32(&mut out, broker.port);
+    }
+    write_i32(&mut out, resp.cluster_authorized_operations);
+    Ok(out)
+}
+
+pub fn decode_describe_cluster_response(version: i16, buf: &[u8]) -> Result<DescribeClusterResponse> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let throttle_ms = dec.read_i32()?;
+    let error_code = dec.read_i16()?;
+    let error_message = dec.read_nullable_string()?;
+    let endpoint_type = dec.read_i8()?;
+    let controller_id = dec.read_i32()?;
+    let len = dec.read_array_len()?;
+    let mut brokers = Vec::with_capacity(len);
+    for _ in 0..len {
+        let broker_id = dec.read_i32()?;
+        let host = dec.read_string()?;
+        let port = dec.read_i32()?;
+        brokers.push(DescribeClusterBroker { broker_id, host, port });
+    }
+    let cluster_authorized_operations = dec.read_i32()?;
+    finish(&dec)?;
+    Ok(DescribeClusterResponse { throttle_ms, error_code, error_message, endpoint_type, controller_id, brokers, cluster_authorized_operations })
+}
+
 pub fn encode_delete_records_request(version: i16, req: &DeleteRecordsRequest) -> Result<Vec<u8>> {
     if version != 0 {
         return Err(unsupported(version));

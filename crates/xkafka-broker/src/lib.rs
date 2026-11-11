@@ -32,7 +32,8 @@ use xkafka_protocol::{
     decode_alter_configs_request, decode_create_partitions_request,
     decode_delete_topics_request, decode_delete_records_request, decode_describe_configs_request,
     decode_describe_groups_request,
-    DELETE_RECORDS, V_DELETE_RECORDS,
+    DELETE_RECORDS, V_DELETE_RECORDS, DESCRIBE_CLUSTER, V_DESCRIBE_CLUSTER,
+    decode_describe_cluster_request,
     decode_request_header, decode_sync_group_request, decode_txn_offset_commit_request,
     decode_produce_response, encode_api_versions_response, encode_fetch_request, encode_produce_request,
     encode_raft_message, encode_raft_response, encode_isr_report, encode_isr_report_response,
@@ -919,6 +920,12 @@ fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Act
             Ok(req) => Action::Respond(node.delete_records(&req)),
             Err(_) => Action::Close,
         },
+        DESCRIBE_CLUSTER if version == V_DESCRIBE_CLUSTER => {
+            match decode_describe_cluster_request(version, body) {
+                Ok(_) => Action::Respond(node.describe_cluster()),
+                Err(_) => Action::Close,
+            }
+        }
         DESCRIBE_CONFIGS if version == V_DESCRIBE_CONFIGS => {
             match decode_describe_configs_request(body) {
                 Ok(resource) => Action::Respond(node.describe_configs(&resource)),
