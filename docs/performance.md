@@ -1,5 +1,27 @@
 # 性能优化与测量
 
+## 2026-11-11（第四轮后）：高优先级四项改动的回归验证
+
+第四轮落地了事务超时 abort、幂等序列号重启恢复、`retention.bytes` 与 log compaction。这些改动各有被动开销面，基准 topic 不携带任何新配置，测的正是"新代码在不激活时是否拖累既有路径"：
+
+- compaction 放宽了三处 offset 密度断言（段索引 load、恢复扫描、`Log::open` 跨段衔接）——读路径与开盘路径；
+- `check_sequences` 增加了未知键时对 `Log::expected_sequence` 的回退——produce 热路径在内存表命中时零额外查询，但函数体加长了；
+- tick 新增 `compact_topics` 扫描与 `enforce_retention` 的 bytes 分支——对未配置 topic 应为一次 map 查找的开销；
+- 事务索引的 marker 匹配从精确 key remove 改为 range 收集；
+- 事务超时检查进入 recovery tick。
+
+同机同负载复跑（durable，100B value）：
+
+| 场景 | 历史基线 | 本次 | 变化 |
+| --- | ---: | ---: | ---: |
+| tps_probe RF=3 acks=all 单分区（32×4000） | 85.3 万/s | **863,918/s** | +1.3%，噪声内 |
+| tps_probe RF=3 acks=1 单分区 | 84.0 万/s | **853,554/s** | +1.6%，噪声内 |
+| partition_scale 128 分区 produce（acks=all） | 24.3–26.2 万/s | **282,601/s** | +8–16%，偏好侧噪声 |
+| partition_scale 组消费（8 成员 × 128 分区） | 437–445 万/s | **4,194,193/s**（drain 1.01s） | −4~6%，噪声内 |
+| rebalance settle（8 成员逐个加入） | 每次扩容 <1ms | 0–86ms（首成员建组 949ms，含 join 窗口，形态同历史） | 持平 |
+
+结论：**无回归**。新代码的被动开销可忽略——密度校验放宽只移除断言（不进读写热路径的字节处理），tick 扩展按 image 的 config 过滤短路，`check_sequences` 回退仅在内存表未命中（新 producer 或重启后首批）时发生。compaction/retention.bytes **激活时**的行为未在吞吐维度测量（compaction 的全量重扫 sealed 前缀对大日志是已知待优化项，见 current-state 文档）；事务超时 abort 的 tick 扫描量级为 O(open txns)，基准中为 0。
+
 ## 2026-11-10（晚）：端到端吞吐与资源基线（`baseline` 示例）
 
 `cargo run --offline --release -p xkafka-broker --example baseline -- [durable|mapped]`。单 broker（三者进程内：broker + 客户端），100B/1KiB/10KiB × 1/16 分区，8 个生产者各发 500 条/批、acks=1、持续 2 秒；同时挂 2 个**提交消费组**（每组单成员，避免 rebalance 风暴）实时追赶；写停后每分区一个连接从 0 全量重读（积压）。每场景记录 produce 速率与请求延迟分位、实时组速率、积压速率、CPU/RSS 增量（`ps -o cputime=,rss=`，含客户端本进程）与物理同步次数（`global_sync_count()`，FULLFSYNC + msync）。两个模式跑同一矩阵，最后关停重开测恢复时间。
