@@ -15,6 +15,8 @@ use xkafka_protocol::{
     decode_sasl_authenticate_response, decode_sasl_handshake_response,
     encode_sasl_authenticate_request, encode_sasl_handshake_request, SaslAuthenticateRequest,
     SaslHandshakeRequest, SASL_AUTHENTICATE, SASL_HANDSHAKE,
+    decode_delete_records_response, encode_delete_records_request,
+    DeleteRecordsRequest, DeleteRecordsTopic, DeleteRecordsPartition, DELETE_RECORDS,
     decode_fetch_response, decode_find_coordinator_response,
     decode_heartbeat_response, decode_init_producer_id_response, decode_join_group_response,
     decode_list_offsets_response, decode_metadata_response, decode_offset_commit_response,
@@ -150,6 +152,30 @@ impl Client {
             return Err(err(format!("api versions error {}", resp.error_code)));
         }
         Ok(resp.api_keys)
+    }
+
+    /// DeleteRecords: drop the partition prefix up to `offset`; returns the
+    /// low watermark the log actually reached.
+    pub async fn delete_records(&mut self, topic: &str, partition: i32, offset: i64) -> Result<i64> {
+        let body = encode_delete_records_request(
+            0,
+            &DeleteRecordsRequest {
+                topics: vec![DeleteRecordsTopic {
+                    name: topic.into(),
+                    partitions: vec![DeleteRecordsPartition { partition, offset }],
+                }],
+                timeout_ms: 5_000,
+            },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self.call(DELETE_RECORDS, 0, &body).await?;
+        let resp = decode_delete_records_response(0, &raw).map_err(|e| err(e.to_string()))?;
+        let partition = resp.topics.first().and_then(|topic| topic.partitions.first())
+            .ok_or_else(|| err("empty delete records response"))?;
+        if partition.error_code != NONE {
+            return Err(err(format!("delete records failed: {}", partition.error_code)));
+        }
+        Ok(partition.low_watermark)
     }
 
     pub async fn create_topic(&mut self, name: &str, partitions: i32, replication: i16) -> Result<()> {

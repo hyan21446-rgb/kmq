@@ -30,7 +30,9 @@ use xkafka_protocol::{
     decode_offset_fetch_request, decode_produce_request, decode_raft_message, decode_raft_response,
     decode_isr_report, decode_isr_report_response,
     decode_alter_configs_request, decode_create_partitions_request,
-    decode_delete_topics_request, decode_describe_configs_request, decode_describe_groups_request,
+    decode_delete_topics_request, decode_delete_records_request, decode_describe_configs_request,
+    decode_describe_groups_request,
+    DELETE_RECORDS, V_DELETE_RECORDS,
     decode_request_header, decode_sync_group_request, decode_txn_offset_commit_request,
     decode_produce_response, encode_api_versions_response, encode_fetch_request, encode_produce_request,
     encode_raft_message, encode_raft_response, encode_isr_report, encode_isr_report_response,
@@ -911,6 +913,10 @@ fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Act
         },
         DELETE_TOPICS if version == V_DELETE_TOPICS => match decode_delete_topics_request(body) {
             Ok(req) => Action::Respond(node.delete_topics(&req)),
+            Err(_) => Action::Close,
+        },
+        DELETE_RECORDS if version == V_DELETE_RECORDS => match decode_delete_records_request(version, body) {
+            Ok(req) => Action::Respond(node.delete_records(&req)),
             Err(_) => Action::Close,
         },
         DESCRIBE_CONFIGS if version == V_DESCRIBE_CONFIGS => {

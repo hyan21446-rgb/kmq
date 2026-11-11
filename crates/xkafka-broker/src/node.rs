@@ -27,6 +27,9 @@ use xkafka_protocol::{
     encode_batch, encode_create_topics_response, encode_delete_topics_response,
     encode_alter_configs_response, encode_create_partitions_response,
     encode_describe_configs_response, encode_describe_groups_response,
+    encode_delete_records_response, decode_delete_records_response,
+    DeleteRecordsRequest, DeleteRecordsResponse, DeleteRecordsResponsePartition,
+    DeleteRecordsResponseTopic, DeleteRecordsTopic, DeleteRecordsPartition,
     encode_fetch_response, encode_find_coordinator_response,
     encode_heartbeat_response, encode_init_producer_id_response, encode_join_group_response,
     encode_leave_group_response, encode_list_groups_response, encode_list_offsets_response, encode_metadata_response,
@@ -898,6 +901,54 @@ impl Node {
             results.push(DeleteTopicsResult { name: name.clone(), error_code: error });
         }
         encode_delete_topics_response(&results)
+    }
+
+    /// DeleteRecords v0: drop each partition's prefix up to the requested
+    /// offset. Per-partition semantics: unknown topic/partition or a
+    /// follower role answers with the matching error; an offset past the HW
+    /// is refused (acks=all replicas may still need that data); anything
+    /// below the log start is an idempotent no-op returning the current
+    /// start as the low watermark.
+    pub(crate) fn delete_records(&mut self, req: &DeleteRecordsRequest) -> Vec<u8> {
+        let mut topics = Vec::with_capacity(req.topics.len());
+        for topic_req in &req.topics {
+            let mut partitions = Vec::with_capacity(topic_req.partitions.len());
+            let leader = self
+                .image
+                .topic_by_name(&topic_req.name)
+                .and_then(|topic| topic.partitions.values().next().map(|partition| partition.leader));
+            for partition_req in &topic_req.partitions {
+                let (error_code, low_watermark) = match leader {
+                    None => (UNKNOWN_TOPIC_OR_PARTITION, -1),
+                    Some(leader) if leader != self.id => (NOT_LEADER_OR_FOLLOWER, -1),
+                    Some(_) => match self.logs.get(&topic_req.name, partition_req.partition) {
+                        None => (UNKNOWN_TOPIC_OR_PARTITION, -1),
+                        Some(log) => {
+                            let outcome = log.with_log(|log| {
+                                if partition_req.offset > log.high_watermark() {
+                                    Ok((OFFSET_OUT_OF_RANGE, -1i64))
+                                } else {
+                                    log.delete_records_before(partition_req.offset)
+                                        .map(|reached| (NONE, reached))
+                                }
+                            });
+                            outcome.unwrap_or((UNKNOWN_TOPIC_OR_PARTITION, -1))
+                        }
+                    }
+                };
+                partitions.push(DeleteRecordsResponsePartition {
+                    partition: partition_req.partition,
+                    low_watermark,
+                    error_code,
+                });
+            }
+            topics.push(DeleteRecordsResponseTopic {
+                name: topic_req.name.clone(),
+                partitions,
+            });
+        }
+        encode_delete_records_response(0, &DeleteRecordsResponse { throttle_ms: 0, topics })
+            .expect("delete records v0 encode")
     }
 
     /// DescribeConfigs v0. One resource per request; topic resources report the
@@ -4176,6 +4227,62 @@ mod tests {
         batch.base_sequence = sequence;
         batch.attributes = 0x10;
         encode_batch(&batch).unwrap()
+    }
+
+    #[test]
+    fn delete_records_drops_the_prefix_via_the_api() {
+        let dir = scratch("delete-records-api");
+        let mut cfg = crate::BrokerConfig::new(1, &dir);
+        cfg.segment_max_bytes = 60;
+        let mut node = Node::open(&cfg, 1).unwrap();
+        create_topic(&mut node, "orders", 1);
+        for value in [b"v0", b"v1", b"v2", b"v3"] {
+            let batch = encode_batch(&RecordBatch::new(vec![Record {
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: None,
+                value: Some(value.to_vec()),
+                headers: Vec::new(),
+            }]))
+            .unwrap();
+            assert_eq!(produce_raw(&mut node, None, "orders", 0, batch), NONE);
+        }
+        node.refresh_hw("orders", 0).ok();
+        node.tick(0);
+
+        let request = |offset: i64| DeleteRecordsRequest {
+            topics: vec![DeleteRecordsTopic {
+                name: "orders".into(),
+                partitions: vec![DeleteRecordsPartition { partition: 0, offset }],
+            }],
+            timeout_ms: 1000,
+        };
+
+        // Past the high watermark: refused per partition.
+        let body = node.delete_records(&request(99));
+        let resp = decode_delete_records_response(0, &body).unwrap();
+        assert_eq!(resp.topics[0].partitions[0].error_code, OFFSET_OUT_OF_RANGE);
+        assert_eq!(resp.topics[0].partitions[0].low_watermark, -1);
+
+        // Up to offset 2: the two sealed head segments go, low watermark 2.
+        let body = node.delete_records(&request(2));
+        let resp = decode_delete_records_response(0, &body).unwrap();
+        assert_eq!(resp.topics[0].partitions[0].error_code, NONE);
+        assert_eq!(resp.topics[0].partitions[0].low_watermark, 2);
+
+        // Unknown topic: flagged per topic, other results unaffected.
+        let mut mixed = request(0);
+        mixed.topics.push(DeleteRecordsTopic {
+            name: "nope".into(),
+            partitions: vec![DeleteRecordsPartition { partition: 0, offset: 0 }],
+        });
+        let body = node.delete_records(&mixed);
+        let resp = decode_delete_records_response(0, &body).unwrap();
+        assert_eq!(resp.topics[0].partitions[0].error_code, NONE, "log start no-op");
+        assert_eq!(resp.topics[0].partitions[0].low_watermark, 2);
+        assert_eq!(resp.topics[1].partitions[0].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

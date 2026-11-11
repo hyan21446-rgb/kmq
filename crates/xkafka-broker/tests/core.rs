@@ -13,6 +13,40 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[tokio::test]
+async fn delete_records_trims_the_prefix_over_the_wire() {
+    let dir = scratch("delete-records");
+    let mut cfg = BrokerConfig::new(1, &dir);
+    cfg.segment_max_bytes = 60;
+    let broker = Broker::start(cfg).await.expect("start");
+    let addr = format!("127.0.0.1:{}", broker.port());
+
+    let mut client = Client::connect(&addr).await.expect("connect");
+    client.create_topic("orders", 1, 1).await.expect("create");
+    // One batch per request so each lands in its own segment at the 60B cap.
+    for value in [b"v0", b"v1", b"v2", b"v3"] {
+        client.produce("orders", 0, &[value], 1).await.expect("produce");
+    }
+
+    // Past the high watermark is refused over the wire too.
+    assert!(client.delete_records("orders", 0, 99).await.is_err());
+
+    let reached = client.delete_records("orders", 0, 2).await.expect("delete records");
+    assert_eq!(reached, 2);
+    // Reading at the deleted prefix is out of range now; the new start is 2.
+    assert!(client.fetch("orders", 0, 0, READ_UNCOMMITTED).await.is_err());
+    let fetched = client.fetch("orders", 0, 2, READ_UNCOMMITTED).await.expect("fetch");
+    assert_eq!(record_values(&fetched), [b"v2".to_vec(), b"v3".to_vec()]);
+    // The earliest offset moved with the deletion.
+    assert_eq!(
+        client.list_offsets("orders", 0, xkafka_protocol::EARLIEST_TIMESTAMP).await.unwrap(),
+        2
+    );
+
+    broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn produce_consume_txn_and_restart() {
     let dir = scratch("core");
     let broker = Broker::start(BrokerConfig::new(1, &dir)).await.expect("start");
