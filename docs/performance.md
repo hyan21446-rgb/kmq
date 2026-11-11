@@ -1,5 +1,25 @@
 # 性能优化与测量
 
+## 2026-11-11（第九轮后）：SASL/配额/TLS/滚动重启的被动开销验证
+
+第九轮落地 SASL/PLAIN、DeleteRecords、DescribeCluster、commit 超时语义、客户端配额、TLS listener（serve 家族泛型化 + 出向 dial 统一）、滚动重启 E2E。被动开销面：SASL 首帧分类与 quota charge 在 serve 每帧路径上（quota=0/SASL 空表时短路）、TLS 泛型静态分发、副本 drain 连接池改 BoxStream（每次 fetch 一次虚调用）、dispatch 两个新分支、commit 预编码超时体。
+
+夜间本机状态使绝对值与历史不可直接比（见下），故用**同机新旧对照**（worktree checkout c5a4ff8 编译同跑）隔离代码因素：
+
+| 场景 | 历史（当时机器） | 本轮 OLD（同机） | 本轮 NEW（同机） | 判定 |
+| --- | ---: | ---: | ---: | --- |
+| tps_probe RF=3 acks=all 单分区 durable | 863,918/s | 802,814–806,744/s | 805,487–818,330/s | **零回归（NEW 略好）** |
+| tps_probe RF=3 acks=1 单分区 durable | 853,554/s | — | 800,672–842,489/s | 噪声内 |
+| tps_probe RF=3 acks=all 单分区 mapped | ~289 万稳定 | — | 2,951,605–3,289,275/s | +2~14% 持平偏好 |
+| tps_probe RF=3 acks=1 单分区 mapped | 289 万 | — | 3,212,173–3,288,626/s | +11~14% 持平偏好 |
+| partition_scale 128 分区 produce acks=all | 282,601/s | 224,887–226,248/s | 212,812–229,521/s | **零回归**（历史值差为本机状态） |
+| partition_scale 组消费（8×128） | 4,194,193/s | — | 4,530,228/s（drain 0.94s） | +8% 持平偏好 |
+| produce_latency RF=3 acks=all p50/p99 | — | — | 10.96ms / 12.16ms | 形态正常 |
+| fetch_latency（RF=1 durable, 7B）p50 | — | — | 10.43ms | 形态正常 |
+
+方法论备注：首轮发现 128 分区 produce 较历史低 ~20%，mapped 单分区反而更快——矛盾信号指向机器状态而非代码。worktree 同机对照证实（OLD=NEW）。**教训已记：夜间长会话后的绝对吞吐不可与历史直接比，回归判定必须同机对照。**
+
+
 ## 2026-11-11（第四轮后）：高优先级四项改动的回归验证
 
 第四轮落地了事务超时 abort、幂等序列号重启恢复、`retention.bytes` 与 log compaction。这些改动各有被动开销面，基准 topic 不携带任何新配置，测的正是"新代码在不激活时是否拖累既有路径"：
