@@ -104,3 +104,59 @@ async fn replication_is_exempt_from_the_quota() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Principal-level quota: alice's two connections share one byte
+/// budget (the second one waits out the window), while bob's own bin
+/// is independent — a user cannot multiply their quota by opening
+/// more connections, and different users do not throttle each other.
+#[tokio::test]
+async fn principal_quota_is_shared_across_connections_but_not_users() {
+    let dir = std::env::temp_dir().join(format!("xk-quota-principal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = BrokerConfig::new(1, &dir);
+    cfg.sasl_plain_users = vec![
+        ("alice".to_string(), "pw".to_string()),
+        ("bob".to_string(), "pw".to_string()),
+    ];
+    // 12KB/s per principal, 8KB payloads: one exchange alone stays
+    // under, two on the same principal cross it.
+    cfg.quota_principal_bytes_per_sec = 12 * 1024;
+    let broker = xkafka_broker::Broker::start(cfg).await.expect("start");
+    let addr = format!("127.0.0.1:{}", broker.port());
+
+    let big: Vec<u8> = b"x".repeat(8 * 1024);
+
+    // Admin as alice to create the topic (cluster ALTER passes with no
+    // ACL file; SCRAM table absent so PLAIN is the mechanism).
+    let mut admin = Client::connect(&addr).await.expect("connect");
+    admin.sasl_plain("alice", "pw").await.expect("auth");
+    admin.create_topic("orders", 1, 1).await.expect("create");
+
+    // Alice, connection 1: stays under the shared budget alone.
+    let mut a1 = Client::connect(&addr).await.expect("connect");
+    a1.sasl_plain("alice", "pw").await.expect("auth");
+    let first = Instant::now();
+    a1.produce("orders", 0, &[&big], 1).await.expect("produce a1");
+    assert!(first.elapsed() < Duration::from_millis(900),
+        "a single exchange under the budget must not wait");
+
+    // Alice, connection 2: the shared bin is already spent.
+    let mut a2 = Client::connect(&addr).await.expect("connect");
+    a2.sasl_plain("alice", "pw").await.expect("auth");
+    let shared = Instant::now();
+    a2.produce("orders", 0, &[&big], 1).await.expect("produce a2");
+    assert!(shared.elapsed() >= Duration::from_millis(900),
+        "the second connection of the same principal must wait out the window, took {:?}",
+        shared.elapsed());
+
+    // Bob: an independent bin, unaffected by alice's spent window.
+    let mut bob = Client::connect(&addr).await.expect("connect");
+    bob.sasl_plain("bob", "pw").await.expect("auth");
+    let independent = Instant::now();
+    bob.produce("orders", 0, &[&big], 1).await.expect("produce bob");
+    assert!(independent.elapsed() < Duration::from_millis(900),
+        "another principal's budget is independent, took {:?}", independent.elapsed());
+
+    broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

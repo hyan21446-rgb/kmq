@@ -55,6 +55,10 @@ async fn main() {
             "--tls-key" => {
                 config.tls_key = Some(std::path::PathBuf::from(need(&mut args, "--tls-key")))
             }
+            "--quota-principal-bytes" => {
+                config.quota_principal_bytes_per_sec =
+                    need(&mut args, "--quota-principal-bytes").parse().expect("bytes per second");
+            }
             "--quota-client-bytes" => {
                 config.quota_client_bytes_per_sec =
                     need(&mut args, "--quota-client-bytes").parse().expect("quota bytes")
@@ -64,7 +68,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N --sasl-scram-file PATH --acl-file PATH --make-scram USER < password"
+                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --quota-principal-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N --sasl-scram-file PATH --acl-file PATH --make-scram USER < password"
                 );
                 return;
             }

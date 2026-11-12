@@ -177,6 +177,9 @@ pub struct BrokerConfig {
     /// frames against one budget); 0 disables. Inter-broker traffic is
     /// never throttled.
     pub quota_client_bytes_per_sec: u64,
+    /// Shared byte-per-second budget per authenticated principal
+    /// across all their connections (0 disables).
+    pub quota_principal_bytes_per_sec: u64,
     /// TLS listener material (PEM). Both set = TLS; unset = plaintext.
     pub tls_cert: Option<std::path::PathBuf>,
     pub tls_key: Option<std::path::PathBuf>,
@@ -232,6 +235,7 @@ impl BrokerConfig {
             sasl_scram_file: None,
             acl_file: None,
             quota_client_bytes_per_sec: 0,
+            quota_principal_bytes_per_sec: 0,
             tls_cert: None,
             tls_key: None,
             segment_max_bytes: 1024 * 1024 * 1024,
@@ -357,6 +361,8 @@ impl Broker {
                 None => Default::default(),
             });
         let quota_limit = config.quota_client_bytes_per_sec;
+        let principal_ledger = (config.quota_principal_bytes_per_sec > 0)
+            .then(|| Arc::new(PrincipalLedger::new(config.quota_principal_bytes_per_sec)));
         let tls: Option<Arc<TlsSuite>> = match (&config.tls_cert, &config.tls_key) {
             (Some(cert), Some(key)) => load_tls_suite(cert, key)
                 .map(Arc::new)
@@ -369,7 +375,7 @@ impl Broker {
         let tick_ms = config.tick_ms.max(10);
         let accept_tls = tls.clone();
         tasks.lock().await.push(tokio::spawn(async move {
-            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), sasl_scram_creds.clone(), acl.clone(), quota_limit, accept_tls).await;
+            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), sasl_scram_creds.clone(), acl.clone(), quota_limit, principal_ledger.clone(), accept_tls).await;
         }));
         let replica_node=node.clone();let replica_io=broker.io.clone();let replica_stop=stop.clone();
         let replica_tls = tls.clone();
@@ -524,6 +530,7 @@ async fn accept_loop(
     sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>>,
     acl: Arc<crate::acl::AclTable>,
     quota_limit: u64,
+    principal_ledger: Option<Arc<PrincipalLedger>>,
     tls: Option<Arc<TlsSuite>>,
 ) {
     loop {
@@ -542,6 +549,7 @@ async fn accept_loop(
                 let sasl_users = sasl_users.clone();
                 let sasl_scram_creds = sasl_scram_creds.clone();
                 let acl = acl.clone();
+                let principal_ledger = principal_ledger.clone();
                 let quota_limit = quota_limit;
                 let tls = tls.clone();
                 let handle = tokio::spawn(async move {
@@ -551,14 +559,14 @@ async fn accept_loop(
                     let _ = match tls.as_ref() {
                         Some(suite) => match suite.acceptor.accept(stream).await {
                             Ok(tls_stream) => {
-                                serve(tls_stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), acl.clone(), quota_limit, tls.clone()).await
+                                serve(tls_stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), acl.clone(), quota_limit, principal_ledger.clone(), tls.clone()).await
                             }
                             Err(error) => {
                                 xlog_warn!("tls_handshake_failed", "error", error);
                                 Ok(())
                             }
                         },
-                        None => serve(stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), acl.clone(), quota_limit, tls).await,
+                        None => serve(stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), acl.clone(), quota_limit, principal_ledger.clone(), tls).await,
                     };
                 });
                 tasks.lock().await.push(handle);
@@ -840,6 +848,21 @@ impl Quota {
         self.charged += bytes;
     }
 
+    /// How long this connection must wait before the next frame: the
+    /// remainder of the window once the budget is spent (zero when the
+    /// budget still has room).
+    fn overrun(&self) -> Duration {
+        if self.limit == 0 {
+            return Duration::ZERO;
+        }
+        let elapsed = std::time::Instant::now().duration_since(self.window_start);
+        if elapsed < Duration::from_secs(1) && self.charged >= self.limit {
+            Duration::from_secs(1) - elapsed
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Sleep out the remainder of the window once the budget is spent,
     /// then start a fresh window.
     async fn throttle(&mut self) {
@@ -856,6 +879,58 @@ impl Quota {
     }
 }
 
+/// Principal-level quota: one shared 1s byte budget per authenticated
+/// user across ALL their connections (a user cannot multiply their
+/// budget by opening more connections). ANONYMOUS and unauthenticated
+/// traffic stays on the per-connection tracker — anonymous connections
+/// must not throttle each other. The lock is held only to charge and
+/// compute the overrun; the sleep happens outside it.
+pub(crate) struct PrincipalLedger {
+    pub limit: u64,
+    bins: std::sync::Mutex<std::collections::HashMap<String, Quota>>,
+}
+
+impl PrincipalLedger {
+    fn new(limit: u64) -> Self {
+        Self { limit, bins: std::sync::Mutex::new(Default::default()) }
+    }
+
+    async fn charge(&self, principal: &str, bytes: u64) {
+        if self.limit == 0 {
+            return;
+        }
+        let overrun = {
+            let mut bins = self.bins.lock().expect("principal ledger lock");
+            let bin = bins
+                .entry(principal.to_string())
+                .or_insert_with(|| Quota::new(self.limit));
+            bin.charge(bytes);
+            bin.overrun()
+        };
+        if !overrun.is_zero() {
+            tokio::time::sleep(overrun).await;
+        }
+    }
+}
+
+/// Charge one frame to the quota source that applies: the shared
+/// principal bin for authenticated users (its throttle sleeps inside
+/// `charge`), the per-connection tracker otherwise.
+async fn bill(
+    ledger: Option<&Arc<PrincipalLedger>>,
+    principal: Option<&str>,
+    quota: &mut Quota,
+    bytes: u64,
+) {
+    if let (Some(ledger), Some(name)) = (ledger, principal) {
+        if name != "ANONYMOUS" {
+            ledger.charge(name, bytes).await;
+            return;
+        }
+    }
+    quota.charge(bytes);
+}
+
 async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut stream: S,
     node: Arc<Mutex<Node>>,
@@ -867,6 +942,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>>,
     acl: Arc<crate::acl::AclTable>,
     quota_limit: u64,
+    principal_ledger: Option<Arc<PrincipalLedger>>,
     tls: Option<Arc<TlsSuite>>,
 ) -> Result<(), BrokerError> {
     // Client quota tracker: charged per request/response frame, throttled
@@ -917,11 +993,18 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
         }
         if client_traffic {
-            quota.charge(frame.len() as u64);
             // The throttle happens before the request is served, so a
             // client that spent its budget observes its next exchange
-            // taking longer — nothing is dropped.
-            quota.throttle().await;
+            // taking longer — nothing is dropped. Principal bins sleep
+            // inside `charge`; the connection tracker throttles here.
+            let shared = matches!(
+                (principal_ledger.as_ref(), principal.as_deref()),
+                (Some(_), Some(name)) if name != "ANONYMOUS"
+            );
+            bill(principal_ledger.as_ref(), principal.as_deref(), &mut quota, frame.len() as u64).await;
+            if !shared {
+                quota.throttle().await;
+            }
         }
         if !authenticated {
             match header.api_key {
@@ -1049,7 +1132,8 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     let ok = write_response(&mut stream, header.api_key, header.api_version,
                         header.correlation_id, &bytes).await.is_ok();
                     if client_traffic {
-                        quota.charge(bytes.len() as u64);
+                        bill(principal_ledger.as_ref(), principal.as_deref(),
+                            &mut quota, bytes.len() as u64).await;
                     }
                     if !ok { break; }
                 }
@@ -1058,7 +1142,8 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         if header.api_key == FETCH && header.api_version == V_FETCH {
             let Ok(req) = decode_fetch_request(body) else { break };
-            if !write_fetch(&mut stream, &io, &header, &req, &stop, &mut quota, client_traffic).await {
+            if !write_fetch(&mut stream, &io, &header, &req, &stop, &mut quota,
+                principal_ledger.as_ref(), principal.as_deref(), client_traffic).await {
                 break;
             }
             continue;
@@ -1083,7 +1168,8 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             Action::Silent => {}
             Action::Respond(bytes) => {
                 if client_traffic {
-                    quota.charge(bytes.len() as u64);
+                    bill(principal_ledger.as_ref(), principal.as_deref(),
+                        &mut quota, bytes.len() as u64).await;
                 }
                 if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &bytes).await.is_err() {
                     break;
@@ -1095,7 +1181,8 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     _ => break,
                 };
                 if client_traffic {
-                    quota.charge(body.len() as u64);
+                    bill(principal_ledger.as_ref(), principal.as_deref(),
+                        &mut quota, body.len() as u64).await;
                 }
                 if write_response(&mut stream, header.api_key, header.api_version, header.correlation_id, &body).await.is_err() {
                     break;
@@ -1139,13 +1226,15 @@ async fn write_fetch<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     req: &FetchRequest,
     stop: &AtomicBool,
     quota: &mut Quota,
+    ledger: Option<&Arc<PrincipalLedger>>,
+    principal: Option<&str>,
     client_traffic: bool,
 ) -> bool {
     if io.halted() || stop.load(Ordering::SeqCst) { return false; }
     let body = io.fetch_wait(req).await;
     if io.halted() || stop.load(Ordering::SeqCst) { return false; }
     if client_traffic {
-        quota.charge(body.len() as u64);
+        bill(ledger, principal, quota, body.len() as u64).await;
     }
     write_response(stream, header.api_key, header.api_version, header.correlation_id, &body)
         .await
