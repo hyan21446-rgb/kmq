@@ -1,6 +1,12 @@
 # Partition reassignment — design (unimplemented)
 
-Date: 2026-11-11. Status: design only; deferred deliberately.
+Date: 2026-11-11. Status: **implemented 2026-11-12** — see commits
+starting `fc062cf`. The shipped shape differs from this sketch in one
+respect: there is no in-progress reassignment state machine. A single
+`ReassignPartition` record swaps the replica set atomically; catch-up
+rides the existing replica_plan/ISR machinery, and the two-step
+protocol (add, wait for ISR, remove) is enforced by refusing records
+whose ISR intersection is empty when the leader departs.
 
 ## Why deferred
 
