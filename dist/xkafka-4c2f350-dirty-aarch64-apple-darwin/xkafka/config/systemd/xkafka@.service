@@ -17,7 +17,10 @@ User=xkafka
 Group=xkafka
 StateDirectory=xkafka/%i
 EnvironmentFile=/etc/xkafka/broker-%i.env
-ExecStart=/opt/xkafka/bin/xkafka-broker --id %i --dir /var/lib/xkafka/%i --metrics-port %i9
+# The launcher sources /opt/xkafka/config/broker.env unless the
+# EnvironmentFile already set XKAFKA_ARGS (it wins — this is the
+# per-instance override channel).
+ExecStart=/opt/xkafka/bin/start.sh --id %i --dir /var/lib/xkafka/%i --metrics-port %i9
 Restart=on-failure
 RestartSec=2
 # A broker holds one file per segment plus one connection per peer;

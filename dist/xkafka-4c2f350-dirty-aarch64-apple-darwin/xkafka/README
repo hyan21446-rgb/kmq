@@ -1,0 +1,22 @@
+xkafka 4c2f350-dirty (aarch64-apple-darwin)
+
+Layout:
+  bin/start.sh       launcher (sources config/broker.env, execs lib/)
+  lib/xkafka-broker  the runtime
+  admin/xkafka-admin operator CLI (topics/cluster/groups/offsets/...)
+  config/            broker.env.example + systemd/docker/prometheus refs
+  tools/             make-scram.sh, interop/latency helpers
+
+Quick start (single node, smoke):
+  cd xkafka && ./bin/start.sh --id 1 --port 9092 --cluster-id smoke
+  ./admin/xkafka-admin --addr 127.0.0.1:9092 topic-create orders 1 1
+
+Quick start (systemd):
+  sudo cp -R xkafka /opt/
+  sudo cp /opt/xkafka/config/systemd/xkafka@.service /etc/systemd/system/
+  sudo mkdir -p /etc/xkafka
+  sudo cp /opt/xkafka/config/broker.env.example /etc/xkafka/broker-1.env
+  sudo systemctl enable --now xkafka@1
+
+Probes: :9091/metrics /healthz /readyz   Alerts: config/prometheus/
+Build stamp: bin/start.sh --version
