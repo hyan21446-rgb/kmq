@@ -65,7 +65,7 @@ Client-side coordinator routing: every group call goes through `Client::group_ca
 - Offsets are per-partition and dense; produce responses return base offsets.
 - `offline_replicas` in metadata = every replica outside the ISR (stalled vs. dead is indistinguishable — same as Kafka).
 - `Broker::stop_replication` / `resume_replication` are `#[doc(hidden)]` test hooks that freeze follower draining while keeping Raft heartbeats alive.
-- Fixed election timeouts are a known livelock risk under lock contention (randomized election timeout is on the roadmap) — don't set `election_ticks = 1` in tests.
+- Election timeouts are randomized on every reset (term bump, election, message from a leader): the mix includes a per-reset counter and wall-clock nanos, so a split vote cannot repeat the same near-simultaneous timeouts round after round. Still don't set `election_ticks = 1` in tests — the jitter window scales with the base.
 - API 103 `IsrReport` gained a `lagging` list without a version field: mixed-version clusters drop such reports; upgrade all brokers together.
 
 ## Documentation map
