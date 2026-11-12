@@ -8,6 +8,7 @@ members = [
     "crates/xkafka-coordinator",
     "crates/xkafka-client",
     "crates/xkafka-broker",
+    "crates/xkafka-admin",
 ]
 
 [workspace.package]

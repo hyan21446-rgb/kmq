@@ -1,0 +1,19 @@
+[package]
+name = "xkafka-admin"
+version = "0.1.0"
+edition = "2021"
+
+# The admin CLI links the client for protocol calls and the broker only
+# in dev/tests to boot a real one in-process for smoke tests.
+[dependencies]
+xkafka-client = { path = "../xkafka-client" }
+xkafka-protocol = { path = "../xkafka-protocol" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+
+[dev-dependencies]
+uuid = "1"
+xkafka-broker = { path = "../xkafka-broker" }
+
+[[bin]]
+name = "xkafka-admin"
+path = "src/main.rs"

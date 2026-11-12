@@ -814,6 +814,17 @@ impl Client {
         Ok(part.offset)
     }
 
+    /// List consumer groups known to this broker. Groups surface once
+    /// they have state here (a member or a committed offset); the wire
+    /// request body is empty at v0.
+    pub async fn list_groups(&mut self) -> Result<Vec<xkafka_protocol::ListGroup>> {
+        use xkafka_protocol::{
+            decode_list_groups_response, LIST_GROUPS, V_LIST_GROUPS,
+        };
+        let raw = self.call(LIST_GROUPS, V_LIST_GROUPS, &[]).await?;
+        decode_list_groups_response(&raw).map_err(|e| ClientError(format!("{e:?}")))
+    }
+
     pub async fn find_coordinator(&mut self, key: &str) -> Result<(i32, String, i32)> {
         let body = encode_find_coordinator_request(&FindCoordinatorRequest {
             key_type: COORDINATOR_GROUP,
