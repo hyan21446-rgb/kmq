@@ -10,7 +10,9 @@ mod node;
 mod data_plane;
 mod routing;
 mod scram;
+mod acl;
 
+pub use acl::{AclRule, AclTable, Kind, Operation};
 pub use scram::{
     base64_encode as scram_base64, credential_for as scram_credential,
     parse_credential_line as scram_parse_credential_line,
@@ -61,6 +63,13 @@ use xkafka_protocol::{
     decode_produce_response, encode_api_versions_response, encode_fetch_request, encode_produce_request,
     encode_raft_message, encode_raft_response, encode_isr_report, encode_isr_report_response,
     encode_request_header, encode_response, encode_simple_error,
+    TOPIC_AUTHORIZATION_FAILED, GROUP_AUTHORIZATION_FAILED, CLUSTER_AUTHORIZATION_FAILED,
+    Decoder,
+    FetchResponse, FetchResponseTopic, FetchResponsePartition,
+    JoinGroupResponse, SyncGroupResponse, HeartbeatResponse, LeaveGroupResponse,
+    OffsetCommitResponse, OffsetFetchResponse, encode_join_group_response,
+    encode_sync_group_response, encode_heartbeat_response, encode_leave_group_response,
+    encode_offset_commit_response, encode_offset_fetch_response,
     frame, supported_apis, FetchPartition, FetchRequest, FetchTopic, ProducePartition, ProduceRequest,
     ProduceTopic, RaftMessage, RequestHeader, SimpleErrorResponse,
     decode_sasl_authenticate_request,
@@ -156,6 +165,9 @@ pub struct BrokerConfig {
     /// SCRAM-SHA-256 credential file: `user:iterations:salt_b64:
     /// stored_key_b64:server_key_b64` per line (see --make-scram).
     pub sasl_scram_file: Option<PathBuf>,
+    /// Static ACL file (`allow,principal,kind,pattern,operation` lines).
+    /// Absent = allow all.
+    pub acl_file: Option<PathBuf>,
     /// Per-connection client byte quota per second (request + response
     /// frames against one budget); 0 disables. Inter-broker traffic is
     /// never throttled.
@@ -213,6 +225,7 @@ impl BrokerConfig {
             metrics_port: None,
             sasl_plain_users: Vec::new(),
             sasl_scram_file: None,
+            acl_file: None,
             quota_client_bytes_per_sec: 0,
             tls_cert: None,
             tls_key: None,
@@ -318,6 +331,14 @@ impl Broker {
         let accept_notify = notify.clone();
         let accept_tasks = tasks.clone();
         let accept_inflight = inflight.clone();
+        let acl: Arc<crate::acl::AclTable> = Arc::new(match &config.acl_file {
+            Some(path) => crate::acl::AclTable::parse(
+                &std::fs::read_to_string(path)
+                    .map_err(|e| BrokerError(format!("--acl-file {path:?}: {e}")))?,
+            )
+            .map_err(BrokerError)?,
+            None => crate::acl::AclTable::allow_all(),
+        });
         let sasl_users: Arc<Vec<(String, String)>> = Arc::new(config.sasl_plain_users.clone());
         let sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>> =
             Arc::new(match &config.sasl_scram_file {
@@ -343,7 +364,7 @@ impl Broker {
         let tick_ms = config.tick_ms.max(10);
         let accept_tls = tls.clone();
         tasks.lock().await.push(tokio::spawn(async move {
-            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), sasl_scram_creds.clone(), quota_limit, accept_tls).await;
+            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), sasl_scram_creds.clone(), acl.clone(), quota_limit, accept_tls).await;
         }));
         let replica_node=node.clone();let replica_io=broker.io.clone();let replica_stop=stop.clone();
         let replica_tls = tls.clone();
@@ -496,6 +517,7 @@ async fn accept_loop(
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
     sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>>,
+    acl: Arc<crate::acl::AclTable>,
     quota_limit: u64,
     tls: Option<Arc<TlsSuite>>,
 ) {
@@ -514,6 +536,7 @@ async fn accept_loop(
                 let inflight = inflight.clone();
                 let sasl_users = sasl_users.clone();
                 let sasl_scram_creds = sasl_scram_creds.clone();
+                let acl = acl.clone();
                 let quota_limit = quota_limit;
                 let tls = tls.clone();
                 let handle = tokio::spawn(async move {
@@ -523,14 +546,14 @@ async fn accept_loop(
                     let _ = match tls.as_ref() {
                         Some(suite) => match suite.acceptor.accept(stream).await {
                             Ok(tls_stream) => {
-                                serve(tls_stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), quota_limit, tls.clone()).await
+                                serve(tls_stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), acl.clone(), quota_limit, tls.clone()).await
                             }
                             Err(error) => {
                                 eprintln!("xkafka-broker tls handshake failed: {error}");
                                 Ok(())
                             }
                         },
-                        None => serve(stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), quota_limit, tls).await,
+                        None => serve(stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), acl.clone(), quota_limit, tls).await,
                     };
                 });
                 tasks.lock().await.push(handle);
@@ -840,6 +863,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
     sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>>,
+    acl: Arc<crate::acl::AclTable>,
     quota_limit: u64,
     tls: Option<Arc<TlsSuite>>,
 ) -> Result<(), BrokerError> {
@@ -858,9 +882,9 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // independent of it — see ordinary_produce_bypasses_node_mutex).
     let sasl_users = &sasl_users[..];
     let mut authenticated = sasl_users.is_empty() && sasl_scram_creds.is_empty();
-    // Set on successful auth; the ACL layer (see authorize docs) consumes
-    // it. ANONYMOUS covers the no-auth passthrough default.
-    let mut _principal = if authenticated { Some("ANONYMOUS".to_string()) } else { None };
+    // Set on successful auth; the ACL gate consumes it. ANONYMOUS covers
+    // the no-auth passthrough default.
+    let mut principal = if authenticated { Some("ANONYMOUS".to_string()) } else { None };
     let mut sasl_mechanism: Option<String> = None;
     let mut scram_session: Option<crate::scram::ScramServer> = None;
     let mut classified = false;
@@ -950,11 +974,11 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             };
                             let (code, message, payload, done) = match outcome {
                                 SaslOutcome::Done(user) => {
-                                    _principal = Some(user);
+                                    principal = Some(user);
                                     (NONE, None, Vec::new(), true)
                                 }
                                 SaslOutcome::Signed(user, payload) => {
-                                    _principal = Some(user);
+                                    principal = Some(user);
                                     (NONE, None, payload, true)
                                 }
                                 SaslOutcome::Continue(payload, session) => {
@@ -1007,6 +1031,18 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             break;
         }
         if io.halted() { break; }
+        // ACL gate: before any fast path or dispatch. ANONYMOUS covers the
+        // no-auth passthrough default; with no file loaded this is a no-op.
+        if let Some(denial) = authorize(
+            &acl,
+            principal.as_deref().unwrap_or("ANONYMOUS"),
+            header.api_key,
+            body,
+        ) {
+            if write_response(&mut stream, header.api_key, header.api_version,
+                header.correlation_id, &denial).await.is_err() { break; }
+            continue;
+        }
         if header.api_key == PRODUCE && header.api_version == V_PRODUCE {
             let Ok(req) = decode_produce_request(body) else { break; };
             if DataPlane::handles(&req) {
@@ -1112,6 +1148,134 @@ async fn write_fetch<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     write_response(stream, header.api_key, header.api_version, header.correlation_id, &body)
         .await
         .is_ok()
+}
+
+/// The ACL verdict for one request: None passes; Some(bytes) is a fully
+/// formed denial response for that API. Scope: resource-level on the data
+/// plane (topic READ/WRITE) and the group plane (group READ), cluster-level
+/// (ALTER) on management APIs — they answer with the generic error body,
+/// so a rejected admin call surfaces as a parse failure on clients that
+/// decode the full response shape. Describe-class and discovery APIs
+/// (metadata, find_coordinator, list_groups, configs, describe_groups)
+/// pass: names leak, data does not. Inter-broker frames never reach here.
+fn authorize(
+    acl: &crate::acl::AclTable,
+    principal: &str,
+    api: i16,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    use crate::acl::{Kind, Operation};
+    if acl.is_allow_all() {
+        return None;
+    }
+    match api {
+        PRODUCE => {
+            let req = decode_produce_request(body).ok()?;
+            let denied = req
+                .topics
+                .iter()
+                .any(|topic| !acl.allows(principal, Kind::Topic, &topic.name, Operation::Write));
+            denied.then(|| {
+                let response = crate::data_plane::refused_produce(&req, TOPIC_AUTHORIZATION_FAILED);
+                xkafka_protocol::encode_produce_response(&response)
+            })
+        }
+        FETCH => {
+            let req = decode_fetch_request(body).ok()?;
+            let denied = req
+                .topics
+                .iter()
+                .any(|topic| !acl.allows(principal, Kind::Topic, &topic.name, Operation::Read));
+            denied.then(|| {
+                let response = FetchResponse {
+                    throttle_ms: 0,
+                    error_code: 0,
+                    session_id: 0,
+                    topics: req
+                        .topics
+                        .iter()
+                        .map(|topic| FetchResponseTopic {
+                            name: topic.name.clone(),
+                            partitions: topic
+                                .partitions
+                                .iter()
+                                .map(|partition| FetchResponsePartition {
+                                    partition: partition.partition,
+                                    error_code: TOPIC_AUTHORIZATION_FAILED,
+                                    high_watermark: -1,
+                                    last_stable_offset: -1,
+                                    log_start_offset: -1,
+                                    aborted: Vec::new(),
+                                    preferred_read_replica: -1,
+                                    records: None,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                };
+                xkafka_protocol::encode_fetch_response(&response)
+            })
+        }
+        JOIN_GROUP | HEARTBEAT | LEAVE_GROUP | SYNC_GROUP | OFFSET_COMMIT | OFFSET_FETCH => {
+            // group_id is the first compact-string field in every one of
+            // these pinned (flexible) versions.
+            let group = Decoder::new(body).read_compact_string().ok()?;
+            let verdict = acl.allows(principal, Kind::Group, &group, Operation::Read);
+            (!verdict).then(|| group_denied(api))
+        }
+        CREATE_TOPICS | DELETE_TOPICS | CREATE_PARTITIONS | ALTER_CONFIGS | DELETE_RECORDS
+        | ALTER_REASSIGN_PARTITIONS | INIT_PRODUCER_ID | ADD_PARTITIONS_TO_TXN
+        | ADD_OFFSETS_TO_TXN | END_TXN | TXN_OFFSET_COMMIT => {
+            let denied = !acl.allows(principal, Kind::Cluster, "*", Operation::Alter);
+            denied.then(|| encode_simple_error(&SimpleErrorResponse {
+                throttle_ms: 0,
+                error_code: CLUSTER_AUTHORIZATION_FAILED,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Correctly-shaped GROUP_AUTHORIZATION_FAILED (87) bodies per group API.
+fn group_denied(api: i16) -> Vec<u8> {
+    let body = match api {
+        JOIN_GROUP => encode_join_group_response(&JoinGroupResponse {
+            throttle_ms: 0,
+            error_code: GROUP_AUTHORIZATION_FAILED,
+            generation_id: -1,
+            protocol_name: String::new(),
+            leader: String::new(),
+            member_id: String::new(),
+            members: Vec::new(),
+        }),
+        SYNC_GROUP => encode_sync_group_response(&SyncGroupResponse {
+            throttle_ms: 0,
+            error_code: GROUP_AUTHORIZATION_FAILED,
+            assignment: Vec::new(),
+        }),
+        HEARTBEAT => encode_heartbeat_response(&HeartbeatResponse {
+            throttle_ms: 0,
+            error_code: GROUP_AUTHORIZATION_FAILED,
+        }),
+        LEAVE_GROUP => encode_leave_group_response(&LeaveGroupResponse {
+            throttle_ms: 0,
+            error_code: GROUP_AUTHORIZATION_FAILED,
+            members: Vec::new(),
+        }),
+        OFFSET_COMMIT => encode_offset_commit_response(&OffsetCommitResponse {
+            throttle_ms: 0,
+            topics: Vec::new(),
+        }),
+        OFFSET_FETCH => encode_offset_fetch_response(&OffsetFetchResponse {
+            throttle_ms: 0,
+            groups: Vec::new(),
+        }),
+        _ => encode_simple_error(&SimpleErrorResponse {
+            throttle_ms: 0,
+            error_code: GROUP_AUTHORIZATION_FAILED,
+        }),
+    };
+    body
 }
 
 fn dispatch(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Action {

@@ -111,7 +111,7 @@ const FETCH_SPIN: Duration = Duration::from_micros(200);
 
 /// A broker-level refusal answers every partition with the same code and
 /// touches nothing: no append, no offset handed out.
-fn refused_produce(req: &ProduceRequest, error_code: i16) -> ProduceResponse {
+pub(crate) fn refused_produce(req: &ProduceRequest, error_code: i16) -> ProduceResponse {
     ProduceResponse {
         throttle_ms: 0,
         topics: req
