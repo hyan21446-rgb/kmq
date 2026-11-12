@@ -50,7 +50,10 @@ use xkafka_protocol::{
     decode_api_versions_request, decode_create_topics_request, decode_end_txn_request,
     decode_fetch_request, decode_find_coordinator_request, decode_heartbeat_request,
     decode_init_producer_id_request, decode_join_group_request, decode_leave_group_request,
-    decode_list_offsets_request, decode_metadata_request, decode_offset_commit_request,
+    decode_list_offsets_request, decode_metadata_request, decode_metadata_response,
+    encode_metadata_response, decode_list_groups_response, encode_list_groups_response,
+    decode_describe_groups_response, encode_describe_groups_response, DescribedGroup,
+    decode_offset_commit_request,
     decode_offset_fetch_request, decode_produce_request, decode_raft_message, decode_raft_response,
     decode_isr_report, decode_isr_report_response,
     decode_alter_configs_request, decode_create_partitions_request,
@@ -1069,7 +1072,14 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         let action = {
             let mut guard = node.lock().await;
-            dispatch(&mut guard, header.api_key, header.api_version, body)
+            dispatch(
+                &mut guard,
+                &acl,
+                principal.as_deref().unwrap_or("ANONYMOUS"),
+                header.api_key,
+                header.api_version,
+                body,
+            )
         };
         pump(&node, &inflight, tls.as_ref().cloned()).await;
         match action {
@@ -1278,15 +1288,29 @@ fn group_denied(api: i16) -> Vec<u8> {
     body
 }
 
-fn dispatch(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Action {
+fn dispatch(
+    node: &mut Node,
+    acl: &crate::acl::AclTable,
+    principal: &str,
+    api: i16,
+    version: i16,
+    body: &[u8],
+) -> Action {
     if node.is_halted() {
         return Action::Close;
     }
-    let action = dispatch_running(node, api, version, body);
+    let action = dispatch_running(node, acl, principal, api, version, body);
     if node.is_halted() { Action::Close } else { action }
 }
 
-fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Action {
+fn dispatch_running(
+    node: &mut Node,
+    acl: &crate::acl::AclTable,
+    principal: &str,
+    api: i16,
+    version: i16,
+    body: &[u8],
+) -> Action {
     match api {
         API_VERSIONS => {
             let response_version = if version <= 0 { 0 } else { version.min(V_API_VERSIONS) };
@@ -1313,7 +1337,43 @@ fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Act
             Err(_) => Action::Close,
         },
         METADATA if version == V_METADATA => match decode_metadata_request(body) {
-            Ok(req) => Action::Respond(node.metadata(&req)),
+            Ok(mut req) => {
+                let gate = !acl.is_allow_all();
+                if gate {
+                    // Request side first: names this principal may not
+                    // describe are dropped before auto-create can fire —
+                    // an unauthorized ask must not leave a topic behind.
+                    if let Some(topics) = req.topics.as_mut() {
+                        topics.retain(|topic| match topic.name.as_deref() {
+                            Some(name) => acl.allows(
+                                principal,
+                                crate::acl::Kind::Topic,
+                                name,
+                                crate::acl::Operation::Describe,
+                            ),
+                            None => true,
+                        });
+                    }
+                }
+                let mut bytes = node.metadata(&req);
+                if gate {
+                    // Response side: the full-list form has no request
+                    // names to gate on; filter what goes back.
+                    if let Ok(mut resp) = decode_metadata_response(&bytes) {
+                        resp.topics.retain(|topic| match topic.name.as_deref() {
+                            Some(name) => acl.allows(
+                                principal,
+                                crate::acl::Kind::Topic,
+                                name,
+                                crate::acl::Operation::Describe,
+                            ),
+                            None => true,
+                        });
+                        bytes = encode_metadata_response(&resp);
+                    }
+                }
+                Action::Respond(bytes)
+            }
             Err(_) => Action::Close,
         },
         OFFSET_COMMIT if version == V_OFFSET_COMMIT => match decode_offset_commit_request(body) {
@@ -1345,10 +1405,55 @@ fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Act
             Err(_) => Action::Close,
         },
         DESCRIBE_GROUPS if version == V_DESCRIBE_GROUPS => match decode_describe_groups_request(body) {
-            Ok(groups) => Action::Respond(node.describe_groups(&groups)),
+            Ok(groups) => {
+                if acl.is_allow_all() {
+                    return Action::Respond(node.describe_groups(&groups));
+                }
+                // Denied groups answer AUTHORIZATION_FAILED instead of
+                // their state — same shape the coordinator uses for
+                // missing groups, so no roster knowledge leaks.
+                let (allowed, denied): (Vec<String>, Vec<String>) = groups
+                    .into_iter()
+                    .partition(|group| {
+                        acl.allows(principal, crate::acl::Kind::Group, group,
+                            crate::acl::Operation::Describe)
+                    });
+                let mut bytes = node.describe_groups(&allowed);
+                if !denied.is_empty() {
+                    if let Ok(mut described) = decode_describe_groups_response(&bytes) {
+                        described.extend(denied.into_iter().map(|group_id| DescribedGroup {
+                            error_code: GROUP_AUTHORIZATION_FAILED,
+                            group_id,
+                            state: String::new(),
+                            protocol_type: String::new(),
+                            protocol_data: String::new(),
+                            members: Vec::new(),
+                        }));
+                        bytes = encode_describe_groups_response(&described);
+                    }
+                }
+                Action::Respond(bytes)
+            }
             Err(_) => Action::Close,
         },
-        LIST_GROUPS if version == V_LIST_GROUPS => Action::Respond(node.list_groups()),
+        LIST_GROUPS if version == V_LIST_GROUPS => {
+            let bytes = node.list_groups();
+            if acl.is_allow_all() {
+                return Action::Respond(bytes);
+            }
+            // The group roster is itself protected data; retain only
+            // groups this principal may describe.
+            match decode_list_groups_response(&bytes) {
+                Ok(mut groups) => {
+                    groups.retain(|group| {
+                        acl.allows(principal, crate::acl::Kind::Group, &group.group_id,
+                            crate::acl::Operation::Describe)
+                    });
+                    Action::Respond(encode_list_groups_response(&groups))
+                }
+                Err(_) => Action::Close,
+            }
+        }
         CREATE_TOPICS if version == V_CREATE_TOPICS => match decode_create_topics_request(body) {
             Ok(req) => node.create_topics(&req),
             Err(_) => Action::Close,

@@ -1091,7 +1091,9 @@ impl Client {
         Ok(())
     }
 
-    async fn call(&mut self, api: i16, version: i16, body: &[u8]) -> Result<Vec<u8>> {
+    /// One request/response exchange on this connection (raw form;
+    /// typed wrappers and tests use it).
+    pub async fn call(&mut self, api: i16, version: i16, body: &[u8]) -> Result<Vec<u8>> {
         let correlation = self.correlation;
         self.correlation = self.correlation.wrapping_add(1);
         let header = encode_request_header(&RequestHeader {

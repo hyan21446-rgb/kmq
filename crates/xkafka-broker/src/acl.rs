@@ -101,9 +101,21 @@ impl AclTable {
             (rule.principal == "*" || rule.principal == principal)
                 && rule.kind == kind
                 && pattern_matches(&rule.pattern, resource)
-                && (rule.operation == Operation::All || rule.operation == operation)
+                && operation_implies(rule.operation, operation)
         })
     }
+}
+
+/// Grant-to-want implication. ALL covers everything; and any of
+/// READ/WRITE/CREATE/ALTER implies DESCRIBE — in xkafka, if a principal
+/// may operate on a resource it may also see it in discovery responses
+/// (real Kafka demands a separate DESCRIBE grant; that split surprises
+/// operators more than it protects, deviation noted in the docs).
+fn operation_implies(grant: Operation, want: Operation) -> bool {
+    grant == Operation::All
+        || grant == want
+        || (want == Operation::Describe
+            && matches!(grant, Operation::Read | Operation::Write | Operation::Create | Operation::Alter))
 }
 
 fn pattern_matches(pattern: &str, resource: &str) -> bool {
@@ -151,6 +163,17 @@ mod tests {
         assert!(!table.allows("ops", Kind::Cluster, "*", Operation::Read));
         // Topic-wide READ.
         assert!(table.allows("reader", Kind::Topic, "whatever", Operation::Read));
+    }
+
+    #[test]
+    fn operating_grants_imply_describe() {
+        let table = AclTable::parse("allow,w,topic,t,WRITE\nallow,r,topic,t,READ\nallow,a,cluster,*,ALTER\n").unwrap();
+        assert!(table.allows("w", Kind::Topic, "t", Operation::Describe));
+        assert!(table.allows("r", Kind::Topic, "t", Operation::Describe));
+        assert!(table.allows("a", Kind::Cluster, "*", Operation::Describe));
+        // Not the other way around.
+        let desc_only = AclTable::parse("allow,d,topic,t,DESCRIBE\n").unwrap();
+        assert!(!desc_only.allows("d", Kind::Topic, "t", Operation::Write));
     }
 
     #[test]

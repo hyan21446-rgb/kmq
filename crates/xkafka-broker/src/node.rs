@@ -5825,11 +5825,12 @@ mod tests {
             let body = xkafka_protocol::encode_init_producer_id_request(&InitProducerIdRequest {
                 transactional_id: Some("t".into()), transaction_timeout_ms: 1000,
             });
-            let action = crate::dispatch(&mut node, xkafka_protocol::INIT_PRODUCER_ID,
-                xkafka_protocol::V_INIT_PRODUCER_ID, &body);
+            let action = crate::dispatch(&mut node, &crate::acl::AclTable::allow_all(), "test",
+                xkafka_protocol::INIT_PRODUCER_ID, xkafka_protocol::V_INIT_PRODUCER_ID, &body);
             assert!(matches!(action, Action::Close), "{name}: must not acknowledge unpersisted identity");
             assert!(node.halted);
-            let versions = crate::dispatch(&mut node, xkafka_protocol::API_VERSIONS, 0, &[]);
+            let versions = crate::dispatch(&mut node, &crate::acl::AclTable::allow_all(), "test",
+                xkafka_protocol::API_VERSIONS, 0, &[]);
             assert!(matches!(versions, Action::Close), "failed node must stay fenced");
             let plan = EndPlan { transactional_id: "t".into(), producer_id: 1, epoch: 0, commit: true,
                 partitions: vec![], offsets: vec![] };

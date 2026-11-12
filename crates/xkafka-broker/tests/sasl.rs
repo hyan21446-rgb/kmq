@@ -227,6 +227,41 @@ async fn acl_file_enforces_topic_group_and_cluster_boundaries() {
         "produce on a topic outside alice's grants must answer 29"
     );
 
+    // Discovery: metadata for both topics returns only the granted one;
+    // the full-list form hides it too; and an unauthorized name in an
+    // auto-create metadata request never creates the topic.
+    let visible = alice.metadata(Some(vec!["orders".into(), "secret".into()]))
+        .await
+        .expect("metadata answers");
+    let names: Vec<&str> = visible.topics.iter()
+        .filter_map(|topic| topic.name.as_deref())
+        .collect();
+    assert_eq!(names, ["orders"], "secret must not appear in topic metadata");
+    let all = alice.metadata(None).await.expect("full metadata");
+    let names: Vec<&str> = all.topics.iter()
+        .filter_map(|topic| topic.name.as_deref())
+        .collect();
+    assert!(!names.contains(&"secret"), "full-list metadata hides secret");
+    let _ = alice.metadata(Some(vec!["ghost".into()])).await;
+    let all = alice.metadata(None).await.expect("full metadata");
+    let names: Vec<&str> = all.topics.iter()
+        .filter_map(|topic| topic.name.as_deref())
+        .collect();
+    assert!(!names.contains(&"ghost"),
+        "an unauthorized auto-create ask must not leave a topic behind");
+
+    // Group discovery: describe_groups on ungranted groups answers 87
+    // per group (raw call; the client has no typed wrapper).
+    {
+        use xkafka_protocol::{DESCRIBE_GROUPS, V_DESCRIBE_GROUPS,
+            encode_describe_groups_request, decode_describe_groups_response};
+        let body = encode_describe_groups_request(&["cg-1".to_string(), "cg-2".to_string()]);
+        let raw = alice.call(DESCRIBE_GROUPS, V_DESCRIBE_GROUPS, &body).await.expect("describe groups");
+        let groups = decode_describe_groups_response(&raw).expect("decode");
+        assert!(groups.iter().all(|group| group.error_code == xkafka_protocol::GROUP_AUTHORIZATION_FAILED),
+            "every ungranted group answers 87, got {groups:?}");
+    }
+
     // Group traffic: 87 in the join body.
     assert!(
         matches!(
