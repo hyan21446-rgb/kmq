@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+pub mod log;
 mod node;
 mod data_plane;
 mod routing;
@@ -260,11 +262,11 @@ impl Broker {
         };
         let port = listener.local_addr().map_err(|e| BrokerError(e.to_string()))?.port();
         if config.low_latency && config.persistence_mode != xkafka_storage::PersistenceMode::Mapped {
-            eprintln!("xkafka low-latency mode implies mapped persistence; enabling it");
+            xlog_info!("low_latency_implies_mapped");
             config.persistence_mode = xkafka_storage::PersistenceMode::Mapped;
         }
         let opened = Node::open(&config, i32::from(port))?;
-        eprintln!("xkafka-broker {}", opened.status_line());
+        xlog_info!("broker_started", "status", opened.status_line());
         let disk = crate::data_plane::DiskGate::new(
             config.dir.join("data"),
             config.disk_reserve_bytes,
@@ -292,7 +294,7 @@ impl Broker {
                 let listener = match tokio::net::TcpListener::bind(("127.0.0.1", metrics_port)).await {
                     Ok(listener) => listener,
                     Err(error) => {
-                        eprintln!("xkafka-broker metrics bind failed on {metrics_port}: {error}");
+                        xlog_warn!("metrics_bind_failed", "port", metrics_port, "error", error);
                         return;
                     }
                 };
@@ -359,7 +361,7 @@ impl Broker {
             (Some(cert), Some(key)) => load_tls_suite(cert, key)
                 .map(Arc::new)
                 .or_else(|| {
-                    eprintln!("xkafka-broker failed to load TLS material; staying plaintext");
+                    xlog_warn!("tls_material_failed");
                     None
                 }),
             _ => None,
@@ -552,7 +554,7 @@ async fn accept_loop(
                                 serve(tls_stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), acl.clone(), quota_limit, tls.clone()).await
                             }
                             Err(error) => {
-                                eprintln!("xkafka-broker tls handshake failed: {error}");
+                                xlog_warn!("tls_handshake_failed", "error", error);
                                 Ok(())
                             }
                         },
@@ -710,10 +712,9 @@ async fn txn_recovery_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_m
                 if let Err(error) = send_marker(marker, tls.as_deref().map(|suite| &suite.connector)).await {
                     let due = last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
                     if due {
-                        eprintln!(
-                            "xkafka-broker pending marker retry failed id={} topic={} partition={} addr={} error={error}",
-                            job.transactional_id, marker.topic, marker.partition, marker.addr
-                        );
+                        xlog_warn!("pending_marker_retry_failed", "id", job.transactional_id,
+                            "topic", marker.topic, "partition", marker.partition, "addr", marker.addr,
+                            "error", error);
                         last_log = Some(tokio::time::Instant::now());
                     }
                     failed = true;
@@ -768,10 +769,8 @@ async fn isr_report_loop(node: Arc<Mutex<Node>>, stop: Arc<AtomicBool>, tick_ms:
             if let Err(error) = send_isr_report(&addr, &report, tls.as_deref().map(|suite| &suite.connector)).await {
                 let due = last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
                 if due {
-                    eprintln!(
-                        "xkafka-broker isr report failed topic={} partition={} addr={} error={error}",
-                        report.topic, report.partition, addr
-                    );
+                    xlog_warn!("isr_report_failed", "topic", report.topic,
+                        "partition", report.partition, "addr", addr, "error", error);
                     last_log = Some(tokio::time::Instant::now());
                 }
             }
@@ -901,7 +900,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         };
         let Ok(frame) = frame else { break };
         let Ok((header, consumed)) = decode_request_header(&frame) else {
-            eprintln!("xkafka-broker closing connection: bad request header");
+            xlog_debug!("bad_request_header");
             break;
         };
         let body = &frame[consumed..];
@@ -1018,19 +1017,13 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     }
                 }
                 _ => {
-                    eprintln!(
-                        "xkafka-broker closing unauthenticated connection api={}",
-                        header.api_key
-                    );
+                    xlog_debug!("unauthenticated_close", "api", header.api_key);
                     break;
                 }
             }
         }
         if !version_ok(header.api_key, header.api_version) && header.api_key != API_VERSIONS {
-            eprintln!(
-                "xkafka-broker closing connection api={} version={}",
-                header.api_key, header.api_version
-            );
+            xlog_debug!("connection_close", "api", header.api_key, "version", header.api_version);
             break;
         }
         if io.halted() { break; }
@@ -1084,7 +1077,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         pump(&node, &inflight, tls.as_ref().cloned()).await;
         match action {
             Action::Close => {
-                eprintln!("xkafka-broker dispatch close api={} version={}", header.api_key, header.api_version);
+                xlog_debug!("dispatch_close", "api", header.api_key, "version", header.api_version);
                 break;
             }
             Action::Silent => {}
@@ -1112,10 +1105,9 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 let mut failed = false;
                 for marker in &job.targets {
                     if let Err(error) = send_marker(marker, tls.as_deref().map(|suite| &suite.connector)).await {
-                        eprintln!(
-                            "xkafka-broker remote marker failed id={} topic={} partition={} addr={} error={error}",
-                            job.transactional_id, marker.topic, marker.partition, marker.addr
-                        );
+                        xlog_warn!("remote_marker_failed", "id", job.transactional_id,
+                            "topic", marker.topic, "partition", marker.partition, "addr", marker.addr,
+                            "error", error);
                         failed = true;
                         break;
                     }
@@ -1325,10 +1317,7 @@ fn dispatch_running(
         PRODUCE if version == V_PRODUCE => match decode_produce_request(body) {
             Ok(req) => node.produce(&req),
             Err(error) => {
-                eprintln!(
-                    "xkafka-broker produce decode {error} len={}",
-                    body.len()
-                );
+                xlog_debug!("produce_decode_error", "len", body.len(), "error", error);
                 Action::Close
             }
         },
@@ -1758,10 +1747,8 @@ async fn replica_fetch(conns: &ReplicaConnections, fetch: &ReplicaFetch, tls: Op
                     }
                     return None;
                 }
-                eprintln!(
-                    "xkafka-broker replica fetch failed topic={} partition={} addr={} error={error}",
-                    fetch.topic, fetch.partition, fetch.addr
-                );
+                xlog_warn!("replica_fetch_failed", "topic", fetch.topic,
+                    "partition", fetch.partition, "addr", fetch.addr, "error", error);
                 return None;
             }
         }
@@ -1772,10 +1759,8 @@ async fn connect_replica(fetch: &ReplicaFetch, tls: Option<&TlsConnector>) -> Op
     match dial(&fetch.addr, tls).await {
         Some(stream) => Some(stream),
         None => {
-            eprintln!(
-                "xkafka-broker replica fetch failed topic={} partition={} addr={}",
-                fetch.topic, fetch.partition, fetch.addr
-            );
+            xlog_warn!("replica_fetch_failed", "topic", fetch.topic,
+                "partition", fetch.partition, "addr", fetch.addr);
             None
         }
     }

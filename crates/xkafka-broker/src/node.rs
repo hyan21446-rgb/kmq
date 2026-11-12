@@ -585,26 +585,18 @@ impl Node {
             let leo = log.leo();
             match suffix_at(raw, leo) {
                 None => {
-                    eprintln!(
-                        "xkafka-broker replica stopped on hole topic={} partition={} leo={leo}",
-                        fetch.topic, fetch.partition
-                    );
+                    xlog_debug!("replica_wait_hole", "topic", fetch.topic,
+                        "partition", fetch.partition, "leo", leo);
                     true
                 }
                 Some(suffix) => {
                     if !suffix.is_empty() && log.append(&suffix, fetch.leader_epoch).is_err() {
-                        eprintln!(
-                            "xkafka-broker replica append failed topic={} partition={}",
-                            fetch.topic, fetch.partition
-                        );
+                        xlog_error!("replica_append_failed", "topic", fetch.topic, "partition", fetch.partition);
                         true
                     } else {
                         let leo = log.leo();
                         if log.set_high_watermark(leader_hw.min(leo)).is_err() {
-                            eprintln!(
-                                "xkafka-broker follower high watermark write failed {}-{}",
-                                fetch.topic, fetch.partition
-                            );
+                            xlog_error!("follower_hw_write_failed", "topic", fetch.topic, "partition", fetch.partition);
                         }
                         false
                     }
@@ -654,7 +646,7 @@ impl Node {
             return encode_simple_error(&SimpleErrorResponse { throttle_ms: 0, error_code: NONE });
         }
         if plan.commit && self.append_offsets(&plan.offsets).is_err() {
-            eprintln!("xkafka-broker end txn offset append failed id={transactional_id}");
+            xlog_error!("end_txn_offset_append_failed", "id", transactional_id);
             return encode_simple_error(&SimpleErrorResponse {
                 throttle_ms: 0,
                 error_code: INVALID_REQUEST,
@@ -694,7 +686,7 @@ impl Node {
         }
         let expired = self.txns.expire(now_ms());
         if expired > 0 {
-            eprintln!("xkafka-broker txn timeout aborted count={expired}");
+            xlog_warn!("txn_timeout_abort", "count", expired);
             // Persist the abort decisions before markers, same ordering as a
             // client-driven EndTxn: a crash resumes the same outcome.
             self.store_txns();
@@ -720,10 +712,7 @@ impl Node {
                 Err(error) => {
                     // A decision that cannot progress would otherwise log on every tick.
                     if self.pending_end_errors.insert(plan.transactional_id.clone(), error) != Some(error) {
-                        eprintln!(
-                            "xkafka-broker pending txn marker retry failed id={} error={error}",
-                            plan.transactional_id
-                        );
+                        xlog_warn!("pending_marker_retry_failed", "id", plan.transactional_id, "error", error);
                     }
                 }
             }
@@ -748,10 +737,8 @@ impl Node {
             match log.truncate_to(leader_hw) {
                 Ok(()) => false,
                 Err(error) => {
-                    eprintln!(
-                        "xkafka-broker replica truncate failed topic={} partition={} error={error}",
-                        fetch.topic, fetch.partition
-                    );
+                    xlog_error!("replica_truncate_failed", "topic", fetch.topic,
+                        "partition", fetch.partition, "error", error);
                     true
                 }
             }
@@ -1676,10 +1663,7 @@ impl Node {
         let targets = match self.write_txn_markers(&plan) {
             Ok(targets) => targets,
             Err(error) => {
-                eprintln!(
-                    "xkafka-broker end txn marker failed id={} error={error}",
-                    req.transactional_id
-                );
+                xlog_warn!("end_txn_marker_failed", "id", req.transactional_id, "error", error);
                 return Action::Respond(encode_simple_error(&SimpleErrorResponse { throttle_ms: 0, error_code: error }));
             }
         };
@@ -1850,7 +1834,7 @@ impl Node {
             }
         };
         if self.refresh_hw(topic, partition).is_err() {
-            eprintln!("xkafka-broker high watermark write failed {topic}-{partition}");
+            xlog_error!("high_watermark_write_failed", "topic", topic, "partition", partition);
             return ProduceResponsePartition {
                 index: partition,
                 error_code: INVALID_REQUEST,
@@ -1920,7 +1904,7 @@ impl Node {
                 log.note_follower(req.replica_id, fetch_offset, now_ms());
             }
             if self.refresh_hw(topic, partition).is_err() {
-                eprintln!("xkafka-broker high watermark write failed {topic}-{partition}");
+                xlog_error!("high_watermark_write_failed", "topic", topic, "partition", partition);
             }
         }
         let log = match self.logs.get_or_create(topic, partition) {
@@ -2267,7 +2251,7 @@ impl Node {
         let mut waits = Vec::new();
         match self.append_offsets(&accepted) {
             Err(()) => {
-                eprintln!("xkafka-broker offset commit append failed group={group}");
+                xlog_error!("offset_commit_append_failed", "group", group);
                 for topic in &mut response {
                     for partition in &mut topic.partitions {
                         if partition.error_code == NONE {
@@ -2328,7 +2312,7 @@ impl Node {
         }
         if self.fail_offset_append {
             self.fail_offset_append = false;
-            eprintln!("xkafka-broker injected offset append failure");
+            xlog_debug!("injected_offset_append_failure");
             return Err(());
         }
         // Bucket per offsets partition (the group's hash): each partition is
@@ -2386,7 +2370,7 @@ impl Node {
                 .is_some_and(|(name, part)| name == topic && *part == *partition)
             {
                 self.fail_marker_partition = None;
-                eprintln!("xkafka-broker injected marker failure topic={topic} partition={partition}");
+                xlog_debug!("injected_marker_failure", "topic", topic, "partition", partition);
                 return Err(INVALID_REQUEST);
             }
             let marker = RecordBatch::control_marker(plan.producer_id, plan.epoch, plan.commit);
@@ -2620,10 +2604,7 @@ impl Node {
         if let Err(error) = self.persist_ready(&ready) {
             self.halted = true;
             self.halt_signal.store(true, Ordering::Release);
-            eprintln!(
-                "xkafka-broker raft persist failed {}: {error}",
-                self.status_line()
-            );
+            xlog_error!("raft_persist_failed", "status", self.status_line(), "error", error);
             return None;
         }
         let committed = ready.committed;
@@ -2633,7 +2614,7 @@ impl Node {
         if let Some((last_index, last_term, data)) = ready.installed_snapshot {
             if !data.is_empty() {
                 if let Err(error) = atomic_replace(&self.dir, "metadata.snapshot", &data) {
-                    eprintln!("xkafka-broker snapshot install persist failed: {error}");
+                    xlog_error!("snapshot_install_persist_failed", "error", error);
                 } else if let Some((commit, _, image)) = load_metadata_snapshot(&self.dir) {
                     self.image = image;
                     self.snapshot_at = commit;
@@ -2644,7 +2625,7 @@ impl Node {
             if let Err(error) = write_raft_log(&self.dir, &self.raft_log)
                 .and_then(|()| write_raft_base(&self.dir, last_index, last_term))
             {
-                eprintln!("xkafka-broker snapshot install geometry persist failed: {error}");
+                xlog_error!("snapshot_geometry_persist_failed", "error", error);
             }
             self.ensure_topic_dirs();
         }
@@ -2709,9 +2690,7 @@ impl Node {
             for (topic, partition) in self.logs.keys() {
                 if !hosting.contains(&(topic.clone(), partition)) {
                     if let Err(error) = self.logs.remove_partition(&topic, partition) {
-                        eprintln!(
-                            "xkafka-broker failed to drop reassigned-away log {topic}-{partition}: {error}"
-                        );
+                        xlog_warn!("reassign_drop_log_failed", "topic", topic, "partition", partition, "error", error);
                     }
                 }
             }
@@ -2721,7 +2700,7 @@ impl Node {
         // attach an old log to a recreated topic of the same name.
         for name in &removed {
             if let Err(error) = self.logs.remove(name) {
-                eprintln!("xkafka-broker failed to remove topic {name} directories: {error}");
+                xlog_warn!("topic_dir_remove_failed", "name", name, "error", error);
             }
         }
         self.ensure_topic_dirs();
@@ -2736,7 +2715,7 @@ impl Node {
         if new_commit > self.snapshot_at + self.snapshot_interval.max(1) && new_commit >= 0 {
             if let Some(entry) = self.raft_log.get(new_commit as usize) {
                 if let Err(error) = write_metadata_snapshot(&self.dir, new_commit, entry.term, &self.image) {
-                    eprintln!("xkafka-broker metadata snapshot write failed: {error}");
+                    xlog_error!("metadata_snapshot_write_failed", "error", error);
                 } else {
                     self.snapshot_at = new_commit;
                     let term = entry.term;
@@ -2757,7 +2736,7 @@ impl Node {
                             // like a failed raft.log sync.
                             self.halted = true;
                             self.halt_signal.store(true, Ordering::Release);
-                            eprintln!("xkafka-broker raft compaction persist failed; halted: {error}");
+                            xlog_error!("raft_compaction_persist_failed", "error", error);
                             return;
                         }
                         self.raft_base = (new_commit, term);
@@ -2788,7 +2767,7 @@ impl Node {
                 // data route forever (no later commit re-runs this), so a
                 // failed open must at least be visible in the log.
                 if let Err(error) = self.logs.get_or_create(&topic, partition) {
-                    eprintln!("xkafka-broker failed to open log {topic}-{partition}: {error}");
+                    xlog_error!("log_open_failed", "topic", topic, "partition", partition, "error", error);
                 }
             }
         }
@@ -2924,16 +2903,13 @@ impl Node {
         let saved = self.txns.snapshot();
         for txn in &saved {
             if let Err(error) = self.append_txn_record(txn) {
-                eprintln!(
-                    "xkafka-broker txn log append failed id={} error={error}",
-                    txn.transactional_id
-                );
+                xlog_error!("txn_log_append_failed", "id", txn.transactional_id, "error", error);
             }
         }
         if let Err(error) = result {
             self.halted = true;
             self.halt_signal.store(true, Ordering::Release);
-            eprintln!("xkafka-broker transaction persistence failed; node halted: {error}");
+            xlog_error!("txn_persist_failed", "error", error);
         }
     }
 

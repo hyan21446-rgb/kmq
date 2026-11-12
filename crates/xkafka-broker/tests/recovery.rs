@@ -39,8 +39,12 @@ fn start(dir: &Path) -> (Process, String) {
         let line = rx
             .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .unwrap_or_else(|e| panic!("broker failed to start: {e}\n{diagnostics}"));
-        if let Some(port) = line.strip_prefix("xkafka-broker listening on ") {
-            return (child, format!("127.0.0.1:{port}"));
+        // The startup handshake: the binary logs a structured
+        // `listening` event; extract the port from its JSON line.
+        if let Some(rest) = line.split("\"event\":\"listening\",\"port\":\"").nth(1) {
+            if let Some(port) = rest.split('"').next() {
+                return (child, format!("127.0.0.1:{port}"));
+            }
         }
         diagnostics.push_str(&line);
         diagnostics.push('\n');

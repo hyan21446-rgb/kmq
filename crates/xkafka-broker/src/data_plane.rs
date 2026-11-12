@@ -346,7 +346,7 @@ impl DataPlane {
                         }
                         Err(error) => {
                             halted_task.store(true, Ordering::Release);
-                            eprintln!("xkafka partition write failed; node halted: {error}");
+                            xlog_error!("partition_write_failed", "error", error);
                         }
                     }
                 })
@@ -417,7 +417,7 @@ impl DataPlane {
             }
             Err(error) => {
                 self.halted.store(true, Ordering::Release);
-                eprintln!("xkafka partition write failed; node halted: {error}");
+                xlog_error!("partition_write_failed", "error", error);
                 produce_error(index, INVALID_REQUEST)
             }
         }
@@ -426,7 +426,7 @@ impl DataPlane {
     pub async fn produce(&self, req: &ProduceRequest) -> ProduceResponse {
         if !self.disk.headroom_ok() {
             // One line per probe window, not per request.
-            eprintln!("xkafka-broker: disk headroom below reserve, refusing produce");
+            xlog_warn!("disk_headroom_refusing_produce");
             return refused_produce(req, KAFKA_STORAGE_ERROR);
         }
         let _activity = self.activity.read().await;
@@ -728,7 +728,7 @@ impl DataPlane {
                 }
             })
         }).await;
-        if !matches!(result,Ok(Ok(()))) {self.halted.store(true,Ordering::Release);eprintln!("xkafka replica I/O failed; node halted");}
+        if !matches!(result,Ok(Ok(()))) {self.halted.store(true,Ordering::Release);xlog_error!("replica_io_failed");}
     }
 
     pub async fn shutdown(&self) {

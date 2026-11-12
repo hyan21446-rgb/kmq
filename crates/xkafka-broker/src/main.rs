@@ -72,7 +72,7 @@ async fn main() {
         }
     }
     let broker = Broker::start(config).await.expect("broker failed to start");
-    eprintln!("xkafka-broker listening on {}", broker.port());
+    xkafka_broker::xlog_info!("listening", "port", broker.port());
     let _ = tokio::signal::ctrl_c().await;
     broker.shutdown().await;
 }
