@@ -1448,8 +1448,10 @@ fn scram_exchange(
     use crate::scram::ScramServer;
     match session {
         None => {
-            // client-first: `n,,n=user,r=cnonce` — the user must exist to
-            // even start (no fake-salt anti-enumeration; documented gap).
+            // client-first: `n,,n=user,r=cnonce`. Unknown users get a
+            // decoy credential so the first exchange succeeds with a
+            // real-shaped server-first — usernames cannot be enumerated
+            // from response shapes; the second exchange always fails.
             let text = std::str::from_utf8(payload).ok();
             let username = text.and_then(|text| {
                 text.strip_prefix("n,,")
@@ -1457,7 +1459,14 @@ fn scram_exchange(
                     .and_then(|attr| attr.strip_prefix("n="))
             });
             let Some(username) = username else { return SaslOutcome::Failed };
-            let Some(credential) = creds.get(username) else { return SaslOutcome::Failed };
+            let decoy;
+            let credential = match creds.get(username) {
+                Some(credential) => credential,
+                None => {
+                    decoy = crate::scram::decoy_credential(username);
+                    &decoy
+                }
+            };
             let nonce = crate::scram::fresh_nonce();
             match ScramServer::client_first(credential, payload, &nonce) {
                 Ok((session, server_first)) => SaslOutcome::Continue(server_first, session),

@@ -41,6 +41,41 @@ pub fn credential_for(password: &[u8], salt: &[u8], iterations: u32) -> ScramCre
     ScramCredential { iterations, salt: salt.to_vec(), stored_key, server_key }
 }
 
+/// Decoy credential for unknown users (anti-enumeration). The first
+/// exchange must succeed with the same shape as a real one — same fields,
+/// same iterations — or an attacker can enumerate valid usernames from
+/// response differences. The salt is HMAC(process secret, username):
+/// stable within the process, useless for precomputation across
+/// restarts. No password can ever match the random stored key, so the
+/// second exchange always fails.
+pub fn decoy_credential(username: &str) -> ScramCredential {
+    use std::sync::OnceLock;
+    static PROCESS_SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    let secret = *PROCESS_SECRET.get_or_init(|| {
+        // Cheap entropy mix (same source as fresh_nonce): wall-clock
+        // nanos and the pid. The bar is "an attacker cannot predict it
+        // from outside", not cryptographic strength.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let mut state = nanos ^ pid.rotate_left(32);
+        let mut out = [0u8; 32];
+        for chunk in out.chunks_mut(8) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            chunk.copy_from_slice(&(state >> 33).to_le_bytes());
+        }
+        out
+    });
+    let salt = hmac_bytes(&secret, username.as_bytes()).to_vec();
+    let stored_key = hmac_bytes(&salt, b"xkafka decoy stored");
+    let server_key = hmac_bytes(&salt, b"xkafka decoy server");
+    ScramCredential { iterations: 4096, salt, stored_key, server_key }
+}
+
 fn hmac_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(key).expect("any key length works for HMAC");
     mac.update(data);
@@ -321,6 +356,47 @@ mod tests {
             server.client_final(format!("c=biws,r=abc,p={}", base64_encode(&[0u8; 32])).as_bytes()),
             Err(ScramError::Failed)
         );
+    }
+
+    #[test]
+    fn decoy_first_round_matches_real_shape() {
+        let decoy = decoy_credential("mallory");
+        assert_eq!(decoy.iterations, 4096);
+        let client_first = b"n,,n=mallory,r=abc123";
+        let (_session, server_first) =
+            ScramServer::client_first(&decoy, client_first, "snonce").unwrap();
+        let text = std::str::from_utf8(&server_first).unwrap();
+        assert!(text.starts_with("r=abc123snonce,s="), "shape must match a real server-first");
+        assert!(text.ends_with(",i=4096"));
+    }
+
+    #[test]
+    fn decoy_second_round_always_fails() {
+        // The attacker picks any password; no proof can match a random
+        // stored key.
+        let decoy = decoy_credential("mallory");
+        let client_first = b"n,,n=mallory,r=abc123";
+        let (session, server_first) =
+            ScramServer::client_first(&decoy, client_first, "snonce").unwrap();
+        let server_first = String::from_utf8(server_first).unwrap();
+        let salted = salted_password(b"any guess", &decoy.salt, decoy.iterations);
+        let client_key = hmac_bytes(&salted, b"Client Key");
+        let client_signature = hmac_bytes(&Sha256::digest(client_key),
+            format!("n=mallory,r=abc123,{server_first},c=biws,r=abc123snonce").as_bytes());
+        let proof: String = base64_encode(
+            &client_key.iter().zip(client_signature).map(|(k, s)| k ^ s).collect::<Vec<u8>>(),
+        );
+        let client_final = format!("c=biws,r=abc123snonce,p={proof}");
+        assert_eq!(session.client_final(client_final.as_bytes()), Err(ScramError::Failed));
+    }
+
+    #[test]
+    fn decoy_salt_is_stable_and_user_distinct() {
+        // Stable within the process (or the two exchanges disagree).
+        assert_eq!(decoy_credential("alice").salt, decoy_credential("alice").salt);
+        // Distinct per user (or one user's salt leaks another's shape).
+        assert_ne!(decoy_credential("alice").salt, decoy_credential("bob").salt);
+        assert_ne!(decoy_credential("alice").salt, b"unit-salt".to_vec());
     }
 
     #[test]
