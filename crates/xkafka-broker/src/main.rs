@@ -1,32 +1,70 @@
-use std::env;
-use std::path::PathBuf;
+//! Broker binary entry: hand-rolled flag parsing (no clap — the surface
+//! is small and offline), env-var arg injection for containers, and a
+//! version banner stamped by build.rs.
 
+use std::env;
 use xkafka_broker::{Broker, BrokerConfig, Voter};
 
 #[tokio::main]
 async fn main() {
-    let mut config = BrokerConfig::new(1, PathBuf::from("data"));
-    let mut args = env::args().skip(1);
+    // `XKAFKA_ARGS` lets a container change flags without rewriting the
+    // ENTRYPOINT: the value is word-split and prepended to argv.
+    let mut args = split_env_args(env::var("XKAFKA_ARGS").unwrap_or_default())
+        .into_iter()
+        .chain(env::args().skip(1));
+    let mut config = BrokerConfig::new(1, std::path::PathBuf::from("data"));
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--id" => config.node_id = need(&mut args, "--id").parse().expect("node id"),
             "--port" => config.listen_port = need(&mut args, "--port").parse().expect("port"),
-            "--dir" => config.dir = PathBuf::from(need(&mut args, "--dir")),
+            "--dir" => config.dir = std::path::PathBuf::from(need(&mut args, "--dir")),
             "--cluster-id" => config.cluster_id = Some(need(&mut args, "--cluster-id")),
-            "--election-ticks" => {
-                config.election_ticks = need(&mut args, "--election-ticks").parse().expect("election ticks")
-            }
             "--voter" => config.voters.push(parse_voter(&need(&mut args, "--voter"))),
-            "--allow-unclean-election" => {
-                config.allow_unclean_election = true;
+            "--election-ticks" => {
+                config.election_ticks =
+                    need(&mut args, "--election-ticks").parse().expect("ticks")
             }
-            "--acl-file" => {
-                config.acl_file = Some(std::path::PathBuf::from(need(&mut args, "--acl-file")));
+            "--isr-timeout-ticks" => {
+                config.isr_timeout_ticks =
+                    need(&mut args, "--isr-timeout-ticks").parse().expect("ticks")
+            }
+            "--tick-ms" => {
+                config.tick_ms = need(&mut args, "--tick-ms").parse().expect("milliseconds")
+            }
+            "--metrics-port" => {
+                config.metrics_port =
+                    Some(need(&mut args, "--metrics-port").parse().expect("port"))
+            }
+            "--disk-reserve-bytes" => {
+                config.disk_reserve_bytes =
+                    need(&mut args, "--disk-reserve-bytes").parse().expect("bytes")
+            }
+            "--allow-auto-topic-creation" => config.allow_auto_topic_creation = true,
+            "--tls-cert" => {
+                config.tls_cert = Some(std::path::PathBuf::from(need(&mut args, "--tls-cert")))
+            }
+            "--tls-key" => {
+                config.tls_key = Some(std::path::PathBuf::from(need(&mut args, "--tls-key")))
+            }
+            "--quota-principal-bytes" => {
+                config.quota_principal_bytes_per_sec =
+                    need(&mut args, "--quota-principal-bytes").parse().expect("bytes per second");
+            }
+            "--quota-client-bytes" => {
+                config.quota_client_bytes_per_sec =
+                    need(&mut args, "--quota-client-bytes").parse().expect("quota bytes")
+            }
+            "--sasl-plain-users" => {
+                config.sasl_plain_users = parse_users(&need(&mut args, "--sasl-plain-users"))
             }
             "--sasl-scram-file" => {
                 config.sasl_scram_file =
-                    Some(std::path::PathBuf::from(need(&mut args, "--sasl-scram-file")));
+                    Some(std::path::PathBuf::from(need(&mut args, "--sasl-scram-file")))
             }
+            "--acl-file" => {
+                config.acl_file = Some(std::path::PathBuf::from(need(&mut args, "--acl-file")))
+            }
+            "--allow-unclean-election" => config.allow_unclean_election = true,
             "--make-scram" => {
                 // Credential generator: prints one file line for the user,
                 // password read from stdin (never an argv — it would land in
@@ -47,31 +85,13 @@ async fn main() {
                 );
                 return;
             }
-            "--disk-reserve-bytes" => {
-                config.disk_reserve_bytes = need(&mut args, "--disk-reserve-bytes")
-                    .parse()
-                    .expect("--disk-reserve-bytes takes a byte count");
-            }
-            "--tls-cert" => {
-                config.tls_cert = Some(std::path::PathBuf::from(need(&mut args, "--tls-cert")))
-            }
-            "--tls-key" => {
-                config.tls_key = Some(std::path::PathBuf::from(need(&mut args, "--tls-key")))
-            }
-            "--quota-principal-bytes" => {
-                config.quota_principal_bytes_per_sec =
-                    need(&mut args, "--quota-principal-bytes").parse().expect("bytes per second");
-            }
-            "--quota-client-bytes" => {
-                config.quota_client_bytes_per_sec =
-                    need(&mut args, "--quota-client-bytes").parse().expect("quota bytes")
-            }
-            "--sasl-plain-users" => {
-                config.sasl_plain_users = parse_users(&need(&mut args, "--sasl-plain-users"))
+            "--version" | "-V" => {
+                println!("xkafka-broker {} (git {})", env!("CARGO_PKG_VERSION"), build_version());
+                return;
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --quota-principal-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N --sasl-scram-file PATH --acl-file PATH --allow-unclean-election --make-scram USER < password"
+                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --isr-timeout-ticks N --tick-ms N --metrics-port N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --quota-principal-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N --sasl-scram-file PATH --acl-file PATH --allow-unclean-election --allow-auto-topic-creation --make-scram USER < password\n\nEvery flag can also arrive via XKAFKA_ARGS (word-split, prepended to argv)."
                 );
                 return;
             }
@@ -82,6 +102,39 @@ async fn main() {
     xkafka_broker::xlog_info!("listening", "port", broker.port());
     let _ = tokio::signal::ctrl_c().await;
     broker.shutdown().await;
+}
+
+/// The stamped build version (git describe, or "dev" outside a checkout).
+pub fn build_version() -> &'static str {
+    env!("XKAFKA_BUILD_VERSION")
+}
+
+/// Split an `XKAFKA_ARGS` value into words. Quoted segments keep their
+/// spaces (user:pass pairs never contain spaces today, but data paths
+/// might); empty input yields no words.
+pub fn split_env_args(text: String) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        words.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            },
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }
 
 fn need(args: &mut impl Iterator<Item = String>, flag: &str) -> String {
@@ -108,4 +161,31 @@ fn parse_users(text: &str) -> Vec<(String, String)> {
             (user.to_string(), pass.to_string())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_env_args;
+
+    #[test]
+    fn env_args_split_on_whitespace_and_drop_empties() {
+        assert!(split_env_args(String::new()).is_empty());
+        assert_eq!(
+            split_env_args("  --id   1  --port 9092 ".into()),
+            ["--id", "1", "--port", "9092"]
+        );
+    }
+
+    #[test]
+    fn env_args_quoted_segments_keep_their_spaces() {
+        assert_eq!(
+            split_env_args("--dir \"/opt/x kafka data\"".into()),
+            ["--dir", "/opt/x kafka data"]
+        );
+    }
+
+    #[test]
+    fn version_banner_names_the_source_stamp() {
+        assert!(super::build_version().len() >= 3);
+    }
 }
