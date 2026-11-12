@@ -94,6 +94,11 @@ pub const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 pub const REQUEST_TIMED_OUT: i16 = 7;
 pub const KAFKA_STORAGE_ERROR: i16 = 56;
 pub const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
+/// The fetch session a client referenced does not exist (evicted or
+/// never minted) — the client must fall back to a full fetch.
+pub const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
+/// The session exists but the epoch is stale — the client must rebuild.
+pub const INVALID_FETCH_SESSION_EPOCH: i16 = 71;
 pub const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 pub const GROUP_AUTHORIZATION_FAILED: i16 = 87;
 pub const FENCED_LEADER_EPOCH: i16 = 74;

@@ -82,9 +82,61 @@ fn available_bytes(root: &std::path::Path) -> Option<u64> {
     fs4::free_space(root).ok()
 }
 
+/// Incremental fetch session lifecycle: sessions are minted, epochs
+/// advance, and stale references fail loudly with the protocol's error
+/// codes so clients can rebuild. This is the protocol-correctness core
+/// — the response still carries the full topic set; the response-delta
+/// optimization lands when the consumer's serial fetch loop becomes a
+/// pooled pipeline that can benefit from smaller responses.
+#[derive(Default)]
+pub(crate) struct FetchSessions {
+    next_id: std::sync::atomic::AtomicI32,
+    entries: std::sync::Mutex<std::collections::HashMap<i32, i32>>,
+}
+
+/// Cap on live sessions; beyond it the table resets wholesale. A fetch
+/// session is rebuildable from one full request, so eviction is cheap
+/// recovery, not data loss.
+const FETCH_SESSION_CAP: usize = 1024;
+/// The client asks for a full (session-rebuilding) fetch.
+const FULL_FETCH_EPOCH: i32 = -1;
+
+impl FetchSessions {
+    /// Resolve one request's (session_id, epoch). Returns the session
+    /// id to answer with and an error code: NONE, 70 (unknown id), or
+    /// 71 (stale epoch).
+    pub(crate) fn resolve(&self, requested: i32, epoch: i32) -> (i32, i16) {
+        use std::sync::atomic::Ordering;
+        if requested == 0 {
+            // The full-fetch form mints a fresh session.
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut entries = self.entries.lock().expect("fetch sessions lock");
+            if entries.len() >= FETCH_SESSION_CAP {
+                entries.clear();
+            }
+            entries.insert(id, 0);
+            return (id, NONE);
+        }
+        let mut entries = self.entries.lock().expect("fetch sessions lock");
+        let Some(current) = entries.get_mut(&requested) else {
+            return (requested, FETCH_SESSION_ID_NOT_FOUND);
+        };
+        if epoch == FULL_FETCH_EPOCH {
+            *current = 0;
+            return (requested, NONE);
+        }
+        if epoch != *current {
+            return (requested, INVALID_FETCH_SESSION_EPOCH);
+        }
+        *current += 1;
+        (requested, NONE)
+    }
+}
+
 pub(crate) struct DataPlane {
     id: i32,
     routes: Routes,
+    pub(crate) sessions: FetchSessions,
     halted: Arc<StopSignal>,
     stopped: Arc<StopSignal>,
     slots: Arc<Semaphore>,
@@ -190,6 +242,7 @@ impl DataPlane {
         Arc::new(Self {
             id,
             routes,
+            sessions: Default::default(),
             halted,
             disk,
             stopped: Arc::new(StopSignal::new(false)),
@@ -519,7 +572,7 @@ impl DataPlane {
         }
     }
 
-    pub async fn fetch_wait(&self, req: &FetchRequest) -> Vec<u8> {
+    pub async fn fetch_wait(&self, req: &FetchRequest, session_id: i32) -> Vec<u8> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64);
         // Subscribe before the first read: a change during the read remains visible.
@@ -536,7 +589,7 @@ impl DataPlane {
             })
         }));
         loop {
-            let (body, ready) = self.fetch(req).await;
+            let (body, ready) = self.fetch(req, session_id).await;
             if ready || self.halted() || tokio::time::Instant::now() >= deadline {
                 return body;
             }
@@ -550,7 +603,7 @@ impl DataPlane {
                 let spin_until = (tokio::time::Instant::now() + FETCH_SPIN).min(deadline);
                 while tokio::time::Instant::now() < spin_until {
                     tokio::task::yield_now().await;
-                    let (body, ready) = self.fetch(req).await;
+                    let (body, ready) = self.fetch(req, session_id).await;
                     if ready || self.halted() {
                         return body;
                     }
@@ -560,7 +613,7 @@ impl DataPlane {
         }
     }
 
-    pub async fn fetch(&self, req: &FetchRequest) -> (Vec<u8>, bool) {
+    pub async fn fetch(&self, req: &FetchRequest, session_id: i32) -> (Vec<u8>, bool) {
         let _activity = self.activity.read().await;
         if self.halted() {
             return (Vec::new(), true);
@@ -680,7 +733,7 @@ impl DataPlane {
             encode_fetch_response(&FetchResponse {
                 throttle_ms: 0,
                 error_code: NONE,
-                session_id: req.session_id,
+                session_id,
                 topics,
             }),
             ready,
@@ -750,6 +803,28 @@ impl DataPlane {
 
 #[cfg(test)]
 mod tests {
+    use super::FetchSessions;
+    use xkafka_protocol::{NONE, FETCH_SESSION_ID_NOT_FOUND, INVALID_FETCH_SESSION_EPOCH};
+
+    #[test]
+    fn fetch_sessions_mint_advance_and_refuse_stale() {
+        let sessions = FetchSessions::default();
+        // Full-fetch form mints.
+        let (id, error) = sessions.resolve(0, 0);
+        assert!(id != 0 && error == NONE);
+        // Sequential epochs advance.
+        assert_eq!(sessions.resolve(id, 0), (id, NONE));
+        assert_eq!(sessions.resolve(id, 1), (id, NONE));
+        // Skipping ahead or repeating is stale — the client rebuilds.
+        assert_eq!(sessions.resolve(id, 1), (id, INVALID_FETCH_SESSION_EPOCH));
+        assert_eq!(sessions.resolve(id, 5), (id, INVALID_FETCH_SESSION_EPOCH));
+        // The full-fetch epoch resets an existing session.
+        assert_eq!(sessions.resolve(id, -1), (id, NONE));
+        assert_eq!(sessions.resolve(id, 0), (id, NONE));
+        // Unknown ids fail with 70.
+        assert_eq!(sessions.resolve(424242, 0), (424242, FETCH_SESSION_ID_NOT_FOUND));
+    }
+
     use super::*;
     use xkafka_storage::SharedLog;
     fn fixture() -> (std::path::PathBuf, Arc<DataPlane>, Vec<SharedLog>) {
@@ -958,7 +1033,7 @@ mod tests {
         let (dir, io, _) = fixture();
         io.produce(&request(0)).await;
         io.produce(&request(1)).await;
-        let (raw, ready) = io.fetch(&fetch_request(1)).await;
+        let (raw, ready) = io.fetch(&fetch_request(1), 0).await;
         assert!(ready);
         let response = decode_fetch_response(&raw).unwrap();
         assert!(response.topics[0].partitions[0].records.is_some());
@@ -1010,7 +1085,7 @@ mod tests {
         });
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let reader = io.clone();
-        let fetch = tokio::spawn(async move { reader.fetch(&fetch_request(1024)).await });
+        let fetch = tokio::spawn(async move { reader.fetch(&fetch_request(1024), 0).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while io.slots.available_permits() == io.io_slots as usize {
                 tokio::task::yield_now().await;
@@ -1113,7 +1188,7 @@ mod tests {
         for _ in 0..2 {
             let io = io.clone();
             let req = req.clone();
-            waiters.push(tokio::spawn(async move { io.fetch_wait(&req).await }));
+            waiters.push(tokio::spawn(async move { io.fetch_wait(&req, 0).await }));
         }
         for waiter in &mut waiters {
             assert!(
@@ -1155,7 +1230,7 @@ mod tests {
         let mut req = fetch_request(1024);
         req.max_wait_ms = 5000;
         let reader = io.clone();
-        let mut waiting = tokio::spawn(async move { reader.fetch_wait(&req).await });
+        let mut waiting = tokio::spawn(async move { reader.fetch_wait(&req, 0).await });
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut waiting)
                 .await
@@ -1186,7 +1261,7 @@ mod tests {
         let mut req = fetch_request(1024);
         req.max_wait_ms = 5000;
         let reader = io.clone();
-        let mut waiting = tokio::spawn(async move { reader.fetch_wait(&req).await });
+        let mut waiting = tokio::spawn(async move { reader.fetch_wait(&req, 0).await });
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut waiting)
                 .await
@@ -1226,9 +1301,9 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(40), &mut pending).await.is_err(),"acks all cannot return before replication");
         assert_eq!(logs[0].leo(),1);
         let mut fetch=fetch_request(1024);fetch.topics[0].partitions.truncate(1);fetch.topics[0].partitions[0].fetch_offset=1;fetch.topics[0].partitions[0].current_leader_epoch=0;
-        fetch.replica_id=2;io.fetch(&fetch).await;
+        fetch.replica_id=2;io.fetch(&fetch, 0).await;
         assert!(tokio::time::timeout(Duration::from_millis(30), &mut pending).await.is_err());
-        fetch.replica_id=3;io.fetch(&fetch).await;
+        fetch.replica_id=3;io.fetch(&fetch, 0).await;
         let response=tokio::time::timeout(Duration::from_secs(1),pending).await.unwrap().unwrap();assert_eq!(response.topics[0].partitions[0].error_code,NONE);
         io.shutdown().await;std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1239,8 +1314,8 @@ mod tests {
         let mut pending=tokio::spawn(async move {writer.produce(&req).await});
         assert!(tokio::time::timeout(Duration::from_millis(40), &mut pending).await.is_err(),"acks all cannot return before replication");
         let mut fetch=fetch_request(1024);fetch.topics[0].partitions.truncate(1);fetch.topics[0].partitions[0].fetch_offset=1;fetch.topics[0].partitions[0].current_leader_epoch=0;
-        fetch.replica_id=2;io.fetch(&fetch).await;
-        fetch.replica_id=3;io.fetch(&fetch).await;
+        fetch.replica_id=2;io.fetch(&fetch, 0).await;
+        fetch.replica_id=3;io.fetch(&fetch, 0).await;
         let response=tokio::time::timeout(Duration::from_secs(1),pending).await.unwrap().unwrap();assert_eq!(response.topics[0].partitions[0].error_code,NONE);
         io.shutdown().await;std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1250,7 +1325,7 @@ mod tests {
         let mut req=request(0);req.acks=-1;req.timeout_ms=30;
         assert_eq!(io.produce(&req).await.topics[0].partitions[0].error_code,REQUEST_TIMED_OUT);
         let mut fetch=fetch_request(1024);fetch.topics[0].partitions.truncate(1);fetch.topics[0].partitions[0].fetch_offset=1;fetch.replica_id=2;fetch.topics[0].partitions[0].current_leader_epoch=-1;
-        let (raw,_)=io.fetch(&fetch).await;assert_eq!(decode_fetch_response(&raw).unwrap().topics[0].partitions[0].error_code,FENCED_LEADER_EPOCH);
+        let (raw,_)=io.fetch(&fetch, 0).await;assert_eq!(decode_fetch_response(&raw).unwrap().topics[0].partitions[0].error_code,FENCED_LEADER_EPOCH);
         assert_eq!(logs[0].high_watermark(),0);
         io.shutdown().await;std::fs::remove_dir_all(dir).unwrap();
     }

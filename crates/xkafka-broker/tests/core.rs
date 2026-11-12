@@ -1808,3 +1808,70 @@ async fn unclean_election_restores_availability_at_a_data_cost() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Incremental fetch sessions (protocol lifecycle): a full fetch mints
+/// a session id, sequential epochs advance it, a stale epoch answers 71
+/// and an unknown id answers 70 — the client's cue to rebuild.
+#[tokio::test]
+async fn fetch_sessions_mint_advance_and_fail_loudly() {
+    let dir = std::env::temp_dir().join(format!("xk-fetch-sessions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let broker = xkafka_broker::Broker::start(BrokerConfig::new(1, &dir)).await.unwrap();
+    let addr = format!("127.0.0.1:{}", broker.port());
+    let mut client = Client::connect(&addr).await.unwrap();
+    client.create_topic("orders", 1, 1).await.unwrap();
+    client.produce("orders", 0, &[b"a"], 1).await.unwrap();
+
+    use xkafka_protocol::{
+        decode_fetch_response, encode_fetch_request, FetchPartition, FetchRequest, FetchTopic,
+        FETCH, FETCH_SESSION_ID_NOT_FOUND, INVALID_FETCH_SESSION_EPOCH, NONE, V_FETCH,
+    };
+    async fn raw_fetch(client: &mut Client, session_id: i32, epoch: i32) -> xkafka_protocol::FetchResponse {
+        let body = encode_fetch_request(&FetchRequest {
+            replica_id: -1,
+            max_wait_ms: 0,
+            min_bytes: 0,
+            max_bytes: 1 << 20,
+            isolation_level: 0,
+            session_id,
+            session_epoch: epoch,
+            topics: vec![FetchTopic {
+                name: "orders".into(),
+                partitions: vec![FetchPartition {
+                    partition: 0,
+                    current_leader_epoch: -1,
+                    fetch_offset: 0,
+                    last_fetched_epoch: -1,
+                    log_start_offset: -1,
+                    partition_max_bytes: 1 << 20,
+                }],
+            }],
+            rack_id: String::new(),
+        });
+        let raw = client.call(FETCH, V_FETCH, &body).await.unwrap();
+        decode_fetch_response(&raw).unwrap()
+    }
+
+    // The full-fetch form mints.
+    let first = raw_fetch(&mut client, 0, 0).await;
+    assert_eq!(first.error_code, NONE);
+    let session = first.session_id;
+    assert!(session != 0, "a full fetch must mint a session id");
+
+    // Sequential epochs keep it alive and echo the same id.
+    let second = raw_fetch(&mut client, session, 0).await;
+    assert_eq!((second.error_code, second.session_id), (NONE, session));
+    let third = raw_fetch(&mut client, session, 1).await;
+    assert_eq!(third.error_code, NONE);
+
+    // A stale epoch is refused loudly.
+    let stale = raw_fetch(&mut client, session, 1).await;
+    assert_eq!(stale.error_code, INVALID_FETCH_SESSION_EPOCH);
+
+    // So is an unknown id.
+    let unknown = raw_fetch(&mut client, 424_242, 0).await;
+    assert_eq!(unknown.error_code, FETCH_SESSION_ID_NOT_FOUND);
+
+    broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

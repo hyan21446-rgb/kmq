@@ -1147,8 +1147,23 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         if header.api_key == FETCH && header.api_version == V_FETCH {
             let Ok(req) = decode_fetch_request(body) else { break };
+            // Session lifecycle: mint, advance, or refuse loudly (70/71)
+            // so the client knows to rebuild with a full fetch.
+            let (session_id, session_error) = io.sessions.resolve(req.session_id, req.session_epoch);
+            if session_error != NONE {
+                let denial = xkafka_protocol::encode_fetch_response(&FetchResponse {
+                    throttle_ms: 0,
+                    error_code: session_error,
+                    session_id,
+                    topics: Vec::new(),
+                });
+                if write_response(&mut stream, header.api_key, header.api_version,
+                    header.correlation_id, &denial).await.is_err() { break; }
+                continue;
+            }
             if !write_fetch(&mut stream, &io, &header, &req, &stop, &mut quota,
-                principal_ledger.as_ref(), principal.as_deref(), client_traffic).await {
+                principal_ledger.as_ref(), principal.as_deref(), session_id,
+                client_traffic).await {
                 break;
             }
             continue;
@@ -1233,10 +1248,11 @@ async fn write_fetch<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     quota: &mut Quota,
     ledger: Option<&Arc<PrincipalLedger>>,
     principal: Option<&str>,
+    session_id: i32,
     client_traffic: bool,
 ) -> bool {
     if io.halted() || stop.load(Ordering::SeqCst) { return false; }
-    let body = io.fetch_wait(req).await;
+    let body = io.fetch_wait(req, session_id).await;
     if io.halted() || stop.load(Ordering::SeqCst) { return false; }
     if client_traffic {
         bill(ledger, principal, quota, body.len() as u64).await;
