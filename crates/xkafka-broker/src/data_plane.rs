@@ -21,6 +21,67 @@ struct Worker {
     gate: Arc<Mutex<()>>,
 }
 
+/// Broker-level disk headroom guard for the produce path. Real probes
+/// call statvfs on the data root at most once per window and cache the
+/// verdict in atomics — the produce path cannot pay a syscall per
+/// request. A probe failure reads as "headroom ok": the reserve is
+/// protection, not a kill switch.
+pub(crate) struct DiskGate {
+    root: std::path::PathBuf,
+    reserve: u64,
+    /// u64::MAX = probe the real filesystem; any other value is a forced
+    /// available-byte count (test hook, bypasses the cache).
+    probe: std::sync::atomic::AtomicU64,
+    ok: std::sync::atomic::AtomicBool,
+    checked_ms: std::sync::atomic::AtomicU64,
+}
+
+const DISK_PROBE_INTERVAL_MS: u64 = 500;
+
+impl DiskGate {
+    pub fn new(root: std::path::PathBuf, reserve: u64) -> Self {
+        Self {
+            root,
+            reserve,
+            probe: std::sync::atomic::AtomicU64::new(u64::MAX),
+            ok: std::sync::atomic::AtomicBool::new(true),
+            checked_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn headroom_ok(&self) -> bool {
+        let forced = self.probe.load(Ordering::Relaxed);
+        if forced != u64::MAX {
+            return forced > self.reserve;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        if now.saturating_sub(self.checked_ms.load(Ordering::Relaxed)) < DISK_PROBE_INTERVAL_MS {
+            return self.ok.load(Ordering::Relaxed);
+        }
+        let ok = match available_bytes(&self.root) {
+            Some(bytes) => bytes > self.reserve,
+            None => true,
+        };
+        self.ok.store(ok, Ordering::Relaxed);
+        self.checked_ms.store(now, Ordering::Relaxed);
+        ok
+    }
+
+    /// Force the available-byte count seen by the gate (test hook).
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn set_probe(&self, bytes: u64) {
+        self.probe.store(bytes, Ordering::Relaxed);
+    }
+}
+
+fn available_bytes(root: &std::path::Path) -> Option<u64> {
+    fs4::free_space(root).ok()
+}
+
 pub(crate) struct DataPlane {
     id: i32,
     routes: Routes,
@@ -38,6 +99,8 @@ pub(crate) struct DataPlane {
     /// Cap on concurrent blocking I/O tasks. Kept next to the semaphore so
     /// shutdown can take all permits and the idle check can compare against it.
     io_slots: u32,
+    /// Disk headroom gate for the produce path. See `DiskGate`.
+    pub(crate) disk: DiskGate,
 }
 
 const QUEUED_KIB: usize = 256 * 1024;
@@ -45,6 +108,26 @@ const GROUP_LIMIT: usize = 64;
 const GROUP_BYTES: usize = 1024 * 1024;
 /// How long a low-latency fetch spins before parking on the watch channel.
 const FETCH_SPIN: Duration = Duration::from_micros(200);
+
+/// A broker-level refusal answers every partition with the same code and
+/// touches nothing: no append, no offset handed out.
+fn refused_produce(req: &ProduceRequest, error_code: i16) -> ProduceResponse {
+    ProduceResponse {
+        throttle_ms: 0,
+        topics: req
+            .topics
+            .iter()
+            .map(|topic| ProduceResponseTopic {
+                name: topic.name.clone(),
+                partitions: topic
+                    .partitions
+                    .iter()
+                    .map(|part| produce_error(part.index, error_code))
+                    .collect(),
+            })
+            .collect(),
+    }
+}
 
 pub(crate) fn produce_error(index: i32, error_code: i16) -> ProduceResponsePartition {
     ProduceResponsePartition {
@@ -102,11 +185,13 @@ impl DataPlane {
         halted: Arc<StopSignal>,
         low_latency: bool,
         io_slots: u32,
+        disk: DiskGate,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
             routes,
             halted,
+            disk,
             stopped: Arc::new(StopSignal::new(false)),
             slots: Arc::new(Semaphore::new(io_slots.max(1) as usize)),
             bytes: Arc::new(Semaphore::new(QUEUED_KIB)),
@@ -339,6 +424,11 @@ impl DataPlane {
     }
 
     pub async fn produce(&self, req: &ProduceRequest) -> ProduceResponse {
+        if !self.disk.headroom_ok() {
+            // One line per probe window, not per request.
+            eprintln!("xkafka-broker: disk headroom below reserve, refusing produce");
+            return refused_produce(req, KAFKA_STORAGE_ERROR);
+        }
         let _activity = self.activity.read().await;
         let deadline=tokio::time::Instant::now()+Duration::from_millis(req.timeout_ms.max(0) as u64);
         let mut topics = Vec::new();
@@ -697,7 +787,14 @@ mod tests {
         ));
         (
             dir,
-            DataPlane::new(1, routes, Arc::new(StopSignal::new(false)), low_latency, crate::DEFAULT_IO_SLOTS),
+            DataPlane::new(
+                1,
+                routes,
+                Arc::new(StopSignal::new(false)),
+                low_latency,
+                crate::DEFAULT_IO_SLOTS,
+                DiskGate::new(std::env::temp_dir(), 1 << 30),
+            ),
             logs,
         )
     }
@@ -1196,6 +1293,30 @@ mod tests {
         assert_eq!(response.topics[0].partitions[0].error_code,NONE);
         assert_eq!(logs[0].high_watermark(),1,"the surviving ISR commits the write");
         io.shutdown().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn produce_is_refused_when_disk_headroom_is_exhausted() {
+        let (dir, io, logs) = fixture();
+        // Zero available bytes: every partition answers STORAGE_ERROR and
+        // nothing appends.
+        io.disk.set_probe(0);
+        let mut req = request(0);
+        req.acks = 1;
+        assert_eq!(io.produce(&req).await.topics[0].partitions[0].error_code, KAFKA_STORAGE_ERROR);
+        assert_eq!(logs[0].leo(), 0, "a refused write must not append");
+        // Headroom back: the very next call succeeds (the override bypasses
+        // the probe cache by design).
+        io.disk.set_probe(8 << 30);
+        assert_eq!(io.produce(&req).await.topics[0].partitions[0].error_code, NONE);
+        assert_eq!(logs[0].leo(), 1);
+        // The default (u64::MAX) probes the real filesystem: the fixture's
+        // temp directory has headroom, so this succeeds too.
+        io.disk.set_probe(u64::MAX);
+        assert_eq!(io.produce(&req).await.topics[0].partitions[0].error_code, NONE);
+        assert_eq!(logs[0].leo(), 2);
+        io.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

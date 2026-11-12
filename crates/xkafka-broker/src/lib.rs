@@ -106,6 +106,8 @@ pub struct BrokerConfig {
     /// Broker default for `acks=all`. Topics may override it with the
     /// `min.insync.replicas` topic config.
     pub min_insync_replicas: i32,
+    /// Disk headroom the broker refuses to produce below (bytes).
+    pub disk_reserve_bytes: u64,
     /// Ticks a voter may stay silent before the controller drops it from every
     /// ISR. Interpreted in the leader's own tick count.
     pub isr_timeout_ticks: u32,
@@ -178,6 +180,7 @@ impl BrokerConfig {
             rebalance_delay_ms: 40,
             allow_auto_topic_creation: true,
             min_insync_replicas: 1,
+        disk_reserve_bytes: 1 << 30,
             isr_timeout_ticks: 40,
             replica_lag_timeout_ms: 10_000,
             replica_lag_max_records: u64::MAX,
@@ -222,7 +225,11 @@ impl Broker {
         }
         let opened = Node::open(&config, i32::from(port))?;
         eprintln!("xkafka-broker {}", opened.status_line());
-        let io = DataPlane::new(config.node_id, opened.data_routes.clone(), opened.halt_signal.clone(), config.low_latency, config.io_slots);
+        let disk = crate::data_plane::DiskGate::new(
+            config.dir.join("data"),
+            config.disk_reserve_bytes,
+        );
+        let io = DataPlane::new(config.node_id, opened.data_routes.clone(), opened.halt_signal.clone(), config.low_latency, config.io_slots, disk);
         let node = Arc::new(Mutex::new(opened));
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());

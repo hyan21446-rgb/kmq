@@ -17,6 +17,11 @@ async fn main() {
                 config.election_ticks = need(&mut args, "--election-ticks").parse().expect("election ticks")
             }
             "--voter" => config.voters.push(parse_voter(&need(&mut args, "--voter"))),
+            "--disk-reserve-bytes" => {
+                config.disk_reserve_bytes = need(&mut args, "--disk-reserve-bytes")
+                    .parse()
+                    .expect("--disk-reserve-bytes takes a byte count");
+            }
             "--tls-cert" => {
                 config.tls_cert = Some(std::path::PathBuf::from(need(&mut args, "--tls-cert")))
             }
@@ -32,7 +37,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --tls-cert PATH --tls-key PATH"
+                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N"
                 );
                 return;
             }
