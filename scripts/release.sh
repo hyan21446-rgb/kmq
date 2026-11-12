@@ -31,13 +31,13 @@ cargo build --offline --release --workspace --bins --target "${TARGET}"
 rm -rf "${STAGE}"
 mkdir -p "${PKG}"/{bin,lib,admin,config,tools}
 
-install -m 0755 bin/start.sh "${PKG}/bin/start.sh"
+install -m 0755 deploy/packaging/bin/start.sh "${PKG}/bin/start.sh"
 install -m 0755 "target/${TARGET}/release/xkafka-broker" "${PKG}/lib/xkafka-broker"
 if [ -f "target/${TARGET}/release/xkafka-admin" ]; then
     install -m 0755 "target/${TARGET}/release/xkafka-admin" "${PKG}/admin/xkafka-admin"
 fi
-install -m 0644 config/broker.env.example "${PKG}/config/broker.env.example"
-install -m 0755 tools/make-scram.sh "${PKG}/tools/make-scram.sh"
+install -m 0644 deploy/packaging/config/broker.env.example "${PKG}/config/broker.env.example"
+install -m 0755 deploy/packaging/tools/make-scram.sh "${PKG}/tools/make-scram.sh"
 # Operational python helpers ship alongside; they only need python3.
 for helper in scripts/*.py; do
     if [ -f "$helper" ]; then install -m 0644 "$helper" "${PKG}/tools/"; fi

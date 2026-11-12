@@ -1,4 +1,4 @@
-xkafka 4c2f350-dirty (aarch64-apple-darwin)
+xkafka a751581-dirty (aarch64-apple-darwin)
 
 Layout:
   bin/start.sh       launcher (sources config/broker.env, execs lib/)

@@ -12,7 +12,7 @@ FROM gcr.io/distroless/cc:latest
 # Same layout as the tarball: bin/ launcher, lib/ runtime, admin/ CLI.
 COPY target/release/xkafka-broker /opt/xkafka/lib/xkafka-broker
 COPY target/release/xkafka-admin /opt/xkafka/admin/xkafka-admin
-COPY bin/start.sh /opt/xkafka/bin/start.sh
+COPY deploy/packaging/bin/start.sh /opt/xkafka/bin/start.sh
 WORKDIR /var/lib/xkafka
 EXPOSE 9092 9091
 # No shell in distroless: probes are the metrics port's /healthz and
