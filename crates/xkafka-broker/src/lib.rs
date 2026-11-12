@@ -173,6 +173,10 @@ pub struct BrokerConfig {
     /// Static ACL file (`allow,principal,kind,pattern,operation` lines).
     /// Absent = allow all.
     pub acl_file: Option<PathBuf>,
+    /// Unclean leader election: when the whole ISR is down, promote the
+    /// first surviving replica instead of waiting — acknowledged-but-
+    /// unreplicated records are lost. Off by default.
+    pub allow_unclean_election: bool,
     /// Per-connection client byte quota per second (request + response
     /// frames against one budget); 0 disables. Inter-broker traffic is
     /// never throttled.
@@ -234,6 +238,7 @@ impl BrokerConfig {
             sasl_plain_users: Vec::new(),
             sasl_scram_file: None,
             acl_file: None,
+            allow_unclean_election: false,
             quota_client_bytes_per_sec: 0,
             quota_principal_bytes_per_sec: 0,
             tls_cert: None,

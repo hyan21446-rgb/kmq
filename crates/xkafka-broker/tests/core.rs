@@ -1665,3 +1665,146 @@ async fn restarted_broker_rejoins_the_isr() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Unclean leader election, end to end. With both followers frozen out
+/// of the ISR and the (sole in-sync) leader killed, the switch-off
+/// world would leave the partition leaderless; with the switch on, a
+/// surviving replica is promoted, its log becomes authoritative (the
+/// acknowledged-but-never-replicated records are gone — that is the
+/// trade), and the partition serves again from offset 0.
+#[tokio::test]
+async fn unclean_election_restores_availability_at_a_data_cost() {
+    let (root, brokers) = start_quorum_with("unclean-e2e", |config| {
+        config.isr_timeout_ticks = 15;
+        config.replica_lag_timeout_ms = 400;
+        config.allow_unclean_election = true;
+    })
+    .await;
+    wait_registered(&brokers, 3).await;
+    let controller = controller_addr(&brokers).await;
+    let mut admin = Client::connect(&controller).await.unwrap();
+    admin.create_topic("orders", 1, 3).await.unwrap();
+    wait_topic_everywhere(&brokers, "orders").await;
+    let leader = partition_leader_addr(&brokers, "orders").await;
+    let mut client = Client::connect(&leader).await.unwrap();
+    assert_eq!(client.produce("orders", 0, &[b"a"], -1).await.unwrap(), 0);
+
+    // Freeze both followers so they lag out of the ISR; keep writing so
+    // the leader sees real lag.
+    for broker in &brokers {
+        let addr = format!("127.0.0.1:{}", broker.port());
+        if addr != leader {
+            broker.stop_replication("orders", 0).await;
+        }
+    }
+    let mut offset = 1i64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "ISR must shrink to the leader");
+        assert_eq!(client.produce("orders", 0, &[b"lag"], 1).await.unwrap(), offset);
+        offset += 1;
+        let Ok(mut probe) = Client::connect(&leader).await else { break };
+        let shrunk = probe
+            .metadata(Some(vec!["orders".into()]))
+            .await
+            .ok()
+            .and_then(|metadata| {
+                metadata
+                    .topics
+                    .iter()
+                    .find(|topic| topic.name.as_deref() == Some("orders"))
+                    .and_then(|topic| topic.partitions.first())
+                    .map(|partition| partition.isr_nodes.len())
+            })
+            .unwrap_or(3);
+        if shrunk == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Kill the sole in-sync member. The survivors take over uncleanly.
+    let leader_index = brokers
+        .iter()
+        .position(|broker| format!("127.0.0.1:{}", broker.port()) == leader)
+        .unwrap();
+    // Killing the sole in-sync member consumes its handle.
+    let mut brokers = brokers;
+    let killed = brokers.remove(leader_index);
+    killed.shutdown().await;
+
+    // Wait for the promotion: a new leader among the survivors.
+    let mut promoted = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        for broker in &brokers {
+            let addr = format!("127.0.0.1:{}", broker.port());
+            if addr == leader {
+                continue;
+            }
+            let Ok(mut probe) = Client::connect(&addr).await else { continue };
+            if let Ok(metadata) = probe.metadata(Some(vec!["orders".into()])).await {
+                if let Some(partition) = metadata
+                    .topics
+                    .iter()
+                    .find(|topic| topic.name.as_deref() == Some("orders"))
+                    .and_then(|topic| topic.partitions.first())
+                {
+                    if partition.leader_id != -1
+                        && partition.leader_id != (leader_index as i32 + 1)
+                    {
+                        promoted = Some((partition.leader_id, addr.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+        if promoted.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (new_leader_id, new_leader_addr) = promoted.expect("a survivor must be promoted");
+
+    // The promoted replica's log is authoritative: everything the dead
+    // leader acknowledged is gone (offsets restart at 0), and the
+    // partition serves again.
+    for broker in &brokers {
+        broker.resume_replication("orders", 0).await;
+    }
+    let _ = new_leader_id;
+    // The promotion lands on the survivors' data planes a beat after
+    // the metadata apply; NOT_LEADER_OR_FOLLOWER during that window is
+    // the client's cue to retry, not a failure.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let written = loop {
+        assert!(std::time::Instant::now() < deadline, "the promotion must reach the data plane");
+        let mut fresh = Client::connect(&new_leader_addr).await.unwrap();
+        match fresh.produce("orders", 0, &[b"post-failover"], 1).await {
+            Ok(base) => break base,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let mut reader = Client::connect(&new_leader_addr).await.unwrap();
+    let fetched = reader.fetch("orders", 0, 0, 0).await.expect("fetch");
+    let texts = record_values(&fetched);
+    // The promoted replica kept whatever it had replicated before
+    // falling out of the ISR (the acks=all head, maybe a lag write or
+    // two), and everything the dead leader acknowledged after that is
+    // gone: `written` (its log end) must be well below what was written
+    // before the kill (`offset`).
+    assert!(
+        (written as i64) < offset,
+        "unreplicated tail must be lost: promoted log end {written}, pre-kill writes {offset}"
+    );
+    assert_eq!(
+        texts.last(),
+        Some(&b"post-failover".to_vec()),
+        "the post-failover write is readable on the promoted leader"
+    );
+
+    for broker in brokers.into_iter().skip(0) {
+        broker.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

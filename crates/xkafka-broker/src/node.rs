@@ -144,6 +144,7 @@ pub(crate) struct Node {
     configured: Vec<Voter>,
     peers: BTreeMap<i32, (String, i32)>,
     allow_auto: bool,
+    allow_unclean_election: bool,
     default_min_isr: i32,
     offsets_topic_partitions: i32,
     snapshot_interval: i64,
@@ -290,6 +291,7 @@ impl Node {
             peers: configured.iter().map(|voter| (voter.id, (voter.host.clone(), voter.port))).collect(),
             configured,
             allow_auto: config.allow_auto_topic_creation,
+            allow_unclean_election: config.allow_unclean_election,
             default_min_isr: config.min_insync_replicas.max(1),
             offsets_topic_partitions: config.offsets_topic_partitions.max(1),
             snapshot_interval: config.snapshot_interval,
@@ -2577,7 +2579,7 @@ impl Node {
         if stale.is_empty() {
             return;
         }
-        let updates = isr_updates(&self.image, &stale);
+        let updates = isr_updates(&self.image, &stale, self.allow_unclean_election);
         for record in updates.into_iter().take(MAX_ISR_UPDATES_PER_TICK) {
             if self.propose(&record).is_err() {
                 return;
@@ -3193,14 +3195,37 @@ fn offsets_replicas(configured: &[i32], self_id: i32) -> Vec<i32> {
 
 /// Metadata changes implied by a set of replicas that stopped answering./// The last in-sync member is never dropped, so a partition keeps one writer,
 /// and `replicas` is left untouched: a returning broker can catch up on its own.
-fn isr_updates(image: &MetadataImage, stale: &BTreeSet<i32>) -> Vec<MetadataRecord> {
+fn isr_updates(image: &MetadataImage, stale: &BTreeSet<i32>, allow_unclean: bool) -> Vec<MetadataRecord> {
     let mut updates = Vec::new();
     for topic in image.topics.values() {
         for (partition, spec) in &topic.partitions {
             let mut isr = spec.isr.clone();
             isr.retain(|id| !stale.contains(id));
             let leader_dead = stale.contains(&spec.leader);
-            if isr.is_empty() || (!leader_dead && isr.len() == spec.isr.len()) {
+            if isr.is_empty() {
+                // The whole ISR is down. Clean-only (the default) leaves
+                // the partition leaderless and waits for an in-sync
+                // replica to return — availability yields to durability.
+                // With the switch on, elect the first surviving replica:
+                // the new leader's log becomes authoritative and every
+                // returning replica truncates to it, so records the dead
+                // leader acknowledged but never replicated are LOST.
+                // That trade is exactly what the operator asked for.
+                if !allow_unclean {
+                    continue;
+                }
+                let survivor = spec.replicas.iter().copied().find(|id| !stale.contains(id));
+                let Some(leader) = survivor else { continue };
+                updates.push(MetadataRecord::UpdatePartition {
+                    topic: topic.name.clone(),
+                    partition: *partition,
+                    leader,
+                    leader_epoch: spec.leader_epoch.saturating_add(1),
+                    isr: vec![leader],
+                });
+                continue;
+            }
+            if !leader_dead && isr.len() == spec.isr.len() {
                 continue;
             }
             let leader = if isr.contains(&spec.leader) { spec.leader } else { isr[0] };
@@ -5627,6 +5652,55 @@ mod tests {
     }
 
     #[test]
+    fn dead_isr_stays_partitioned_without_the_unclean_switch() {
+        // Leader 1 was the last in-sync member and died: with the
+        // switch off, nothing changes — the partition waits for a
+        // former in-sync replica rather than risk data loss.
+        let mut image = MetadataImage::default();
+        image.apply(&MetadataRecord::CreateTopic {
+            name: "orders".into(),
+            id: Uuid::from_u128(11),
+            internal: false,
+            partitions: vec![
+                PartitionSpec { partition: 0, leader: 1, leader_epoch: 4, replicas: vec![1, 2, 3], isr: vec![1] },
+            ],
+            configs: Vec::new(),
+        });
+        assert!(isr_updates(&image, &BTreeSet::from([1]), false).is_empty());
+    }
+
+    #[test]
+    fn unclean_election_promotes_a_surviving_replica() {
+        // Same shape, switch on: the first surviving replica takes over
+        // with a fresh epoch and an ISR of itself; replicas 2 and 3 were
+        // out of the ISR, so acknowledged-but-unreplicated records are
+        // gone by definition — that is what "unclean" buys.
+        let mut image = MetadataImage::default();
+        image.apply(&MetadataRecord::CreateTopic {
+            name: "orders".into(),
+            id: Uuid::from_u128(11),
+            internal: false,
+            partitions: vec![
+                PartitionSpec { partition: 0, leader: 1, leader_epoch: 4, replicas: vec![1, 2, 3], isr: vec![1] },
+                // Everyone down: still no election possible.
+                PartitionSpec { partition: 1, leader: 2, leader_epoch: 0, replicas: vec![1, 2], isr: vec![2] },
+            ],
+            configs: Vec::new(),
+        });
+        let updates = isr_updates(&image, &BTreeSet::from([1, 2]), true);
+        let got: Vec<_> = updates
+            .iter()
+            .map(|record| match record {
+                MetadataRecord::UpdatePartition { partition, leader, leader_epoch, isr, .. } => {
+                    (*partition, *leader, *leader_epoch, isr.clone())
+                }
+                other => panic!("unexpected record {other:?}"),
+            })
+            .collect();
+        assert_eq!(got, vec![(0, 3, 5, vec![3])]);
+    }
+
+    #[test]
     fn isr_updates_drop_dead_replicas_and_move_leadership() {
         let mut image = MetadataImage::default();
         image.apply(&MetadataRecord::CreateTopic {
@@ -5640,7 +5714,7 @@ mod tests {
             ],
             configs: Vec::new(),
         });
-        let updates = isr_updates(&image, &BTreeSet::from([2]));
+        let updates = isr_updates(&image, &BTreeSet::from([2]), false);
         let got: Vec<_> = updates
             .iter()
             .map(|record| match record {
@@ -5660,7 +5734,7 @@ mod tests {
             ],
             "the last in-sync replica is never dropped, so partition 2 is skipped"
         );
-        assert!(isr_updates(&image, &BTreeSet::new()).is_empty());
+        assert!(isr_updates(&image, &BTreeSet::new(), false).is_empty());
     }
 
     #[test]
