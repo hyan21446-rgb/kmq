@@ -1,0 +1,50 @@
+# A three-broker quorum on one host: the smallest deployment whose
+# failover semantics match production (a majority survives any single
+# broker dying). Voter addresses use the compose service names.
+#
+#   docker compose -f deploy/docker/docker-compose.yml up
+#
+# Metrics: 9091/9093/9095 on the host; data: named volumes.
+# NOTE on healthcheck: the image is distroless (no shell, no wget), so
+# compose-level healthchecks cannot probe /readyz. Kubernetes users get
+# HTTP probes natively; plain docker relies on `docker events` +
+# restart:always, and Prometheus alerting (deploy/prometheus) covers
+# readiness drift.
+services:
+  broker1:
+    image: xkafka:latest
+    container_name: xkafka-1
+    restart: always
+    environment:
+      XKAFKA_ARGS: >-
+        --port 9092 --cluster-id compose-quorum
+        --voter 1@broker1:9092 --voter 2@broker2:9092 --voter 3@broker3:9092
+        --metrics-port 9091
+    ports: ["9092:9092", "9091:9091"]
+    volumes: [xkafka-1:/var/lib/xkafka]
+  broker2:
+    image: xkafka:latest
+    container_name: xkafka-2
+    restart: always
+    environment:
+      XKAFKA_ARGS: >-
+        --port 9092 --cluster-id compose-quorum
+        --voter 1@broker1:9092 --voter 2@broker2:9092 --voter 3@broker3:9092
+        --metrics-port 9091
+    ports: ["9093:9092", "9094:9091"]
+    volumes: [xkafka-2:/var/lib/xkafka]
+  broker3:
+    image: xkafka:latest
+    container_name: xkafka-3
+    restart: always
+    environment:
+      XKAFKA_ARGS: >-
+        --port 9092 --cluster-id compose-quorum
+        --voter 1@broker1:9092 --voter 2@broker2:9092 --voter 3@broker3:9092
+        --metrics-port 9091
+    ports: ["9095:9092", "9096:9091"]
+    volumes: [xkafka-3:/var/lib/xkafka]
+volumes:
+  xkafka-1:
+  xkafka-2:
+  xkafka-3:

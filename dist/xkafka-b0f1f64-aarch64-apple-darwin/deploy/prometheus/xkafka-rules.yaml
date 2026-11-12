@@ -1,0 +1,85 @@
+# xkafka Prometheus alerting rules.
+# Every expression below references gauges the broker actually exports
+# (see Node::metrics_text); load with:
+#   prometheus --web.enable-lifecycle --config.file=... (rule_files entry)
+#
+# Scraping convention: one target per broker metrics port, job "xkafka".
+groups:
+  - name: xkafka-quorum
+    rules:
+      - alert: XkafkaNoController
+        expr: max(xkafka_raft_is_leader) == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "No broker leads the metadata quorum"
+          description: >
+            Every scrape of xkafka_raft_is_leader is 0 for 30s: the quorum
+            is in a live-lock or a majority is down. Produces and metadata
+            changes are failing cluster-wide.
+
+      - alert: XkafkaNodeNotReady
+        expr: xkafka_quorum_ready == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Broker {{ $labels.instance }} cannot see the quorum leader"
+          description: >
+            The node has been a Raft candidate for over a minute — its
+            routes cannot be trusted. If a load balancer steers traffic by
+            /readyz it has already stopped sending here.
+
+      - alert: XkafkaBrokerCountDropped
+        expr: xkafka_metadata_brokers < xkafka_metadata_brokers offset 5m
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Registered broker count dropped on {{ $labels.instance }}"
+          description: >
+            Went from {{ $value | humanize }} brokers five minutes ago to
+            fewer now. Check whether a broker crashed or only lost its
+            registration.
+
+  - name: xkafka-replication
+    rules:
+      - alert: XkafkaUnderReplicatedPartitions
+        expr: sum(xkafka_under_replicated_partitions) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} partitions under-replicated for 2m"
+          description: >
+            ISR is smaller than the replica set. acks=all produce latency
+            rises as waiters gate on a shrinking ISR; check the lagging
+            follower before the controller shrinks further.
+
+      - alert: XkafkaLeaderlessPartitions
+        expr: sum(xkafka_leaderless_partitions) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} partitions have no leader"
+          description: >
+            Either a failover is in flight (should be seconds) or the ISR
+            is fully down and the clean-only default is holding the
+            partition leaderless. If the data loss trade is acceptable,
+            --allow-unclean-election on restart promotes a survivor.
+
+  - name: xkafka-growth
+    rules:
+      - alert: XkafkaOffsetStall
+        expr: increase(xkafka_raft_commit_index[10m]) == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Metadata commit index flat for 10m on {{ $labels.instance }}"
+          description: >
+            No metadata change in ten minutes. Normal for an idle cluster;
+            suspicious if producers are running — check whether the quorum
+            is livelocked (pair with XkafkaNoController).

@@ -1,0 +1,31 @@
+# xkafka systemd unit (template): one instance per broker id.
+#
+#   cp xkafka@.service /etc/systemd/system/
+#   systemctl enable --now xkafka@1 xkafka@2 xkafka@3
+#
+# Flags live in /etc/xkafka/broker-%i.env (EnvironmentFile), so a
+# configuration change never edits the unit: XKAFKA_ARGS is word-split
+# by the binary and prepended to argv. Data lives in StateDirectory.
+[Unit]
+Description=xkafka broker %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xkafka
+Group=xkafka
+StateDirectory=xkafka/%i
+EnvironmentFile=/etc/xkafka/broker-%i.env
+ExecStart=/opt/xkafka/bin/xkafka-broker --id %i --dir /var/lib/xkafka/%i --metrics-port %i9
+Restart=on-failure
+RestartSec=2
+# A broker holds one file per segment plus one connection per peer;
+# the kernel default (256 on some distros) starves wide topics.
+LimitNOFILE=65536
+# Durable writes are the product; never let the OOM killer trade them
+# away silently — fail loudly and let systemd restart.
+OOMPolicy=stop
+
+[Install]
+WantedBy=multi-user.target
