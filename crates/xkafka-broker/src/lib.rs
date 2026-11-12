@@ -326,9 +326,22 @@ impl Broker {
                         };
                         let head = String::from_utf8_lossy(&request[..read]);
                         let first_line = head.lines().next().unwrap_or_default();
+                        // Three probes, one loop: /metrics for Prometheus,
+                        // /healthz for "the process serves at all" (restart
+                        // cue), /readyz for "routes can be trusted" (traffic
+                        // cue — a candidate mid-election answers 503).
                         let (status, body, content_type) = if first_line.starts_with("GET /metrics") {
                             let text = node.lock().await.metrics_text();
                             ("200 OK", text, "text/plain; version=0.0.4")
+                        } else if first_line.starts_with("GET /healthz") {
+                            ("200 OK", "ok\n".to_string(), "text/plain")
+                        } else if first_line.starts_with("GET /readyz") {
+                            let node = node.lock().await;
+                            if node.quorum_ready() {
+                                ("200 OK", "ready\n".to_string(), "text/plain")
+                            } else {
+                                ("503 Service Unavailable", "not-ready\n".to_string(), "text/plain")
+                            }
                         } else {
                             ("404 Not Found", String::new(), "text/plain")
                         };

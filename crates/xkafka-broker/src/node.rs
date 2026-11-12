@@ -430,6 +430,13 @@ impl Node {
     /// need hot-path instrumentation (records in/out) are deliberately out of
     /// scope until the data plane grows them; everything here is derivable
     /// from existing state at scrape time.
+    /// Readiness: this node knows who leads the metadata quorum (itself
+    /// or a peer). A candidate is mid-election and cannot trust its
+    /// routes — the load balancer's cue to stop sending traffic.
+    pub(crate) fn quorum_ready(&self) -> bool {
+        self.raft.role() != xkafka_raft::Role::Candidate
+    }
+
     pub(crate) fn metrics_text(&mut self) -> String {
         let mut out = String::new();
         let help = |out: &mut String, name: &str, text: &str| {
@@ -449,6 +456,31 @@ impl Node {
         out.push_str(&format!("xkafka_groups {}\n", self.groups.group_count()));
         help(&mut out, "xkafka_txn_active", "Transactions not yet complete");
         out.push_str(&format!("xkafka_txn_active {}\n", self.txns.active_count()));
+        // SLO gauges an operator alerts on: a partition whose ISR is
+        // smaller than its replica set is under-replicated; one with no
+        // leader is leaderless (the clean-only failover window). Both
+        // count shrunk-but-serving and dead-waiting separately from the
+        // per-partition detail above.
+        let under_replicated = self
+            .image
+            .topics
+            .values()
+            .flat_map(|topic| topic.partitions.values())
+            .filter(|spec| spec.isr.len() < spec.replicas.len())
+            .count();
+        help(&mut out, "xkafka_under_replicated_partitions", "Partitions whose ISR is smaller than the replica set");
+        out.push_str(&format!("xkafka_under_replicated_partitions {under_replicated}\n"));
+        let leaderless = self
+            .image
+            .topics
+            .values()
+            .flat_map(|topic| topic.partitions.values())
+            .filter(|spec| spec.leader < 0)
+            .count();
+        help(&mut out, "xkafka_leaderless_partitions", "Partitions with no elected leader");
+        out.push_str(&format!("xkafka_leaderless_partitions {leaderless}\n"));
+        help(&mut out, "xkafka_quorum_ready", "1 when this node knows the metadata-quorum leader (itself or a peer)");
+        out.push_str(&format!("xkafka_quorum_ready {}\n", i32::from(self.quorum_ready())));
         help(&mut out, "xkafka_log_end_offset", "Log end offset per partition");
         help(&mut out, "xkafka_isr_size", "In-sync replicas per partition");
         for (name, topic) in &self.image.topics {
@@ -5649,6 +5681,34 @@ mod tests {
         assert_eq!(node.image.topic_by_name("orders").unwrap().partitions[&0].isr, vec![1, 2, 3]);
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metrics_count_under_replicated_and_leaderless_partitions() {
+        let mut image = MetadataImage::default();
+        image.apply(&MetadataRecord::CreateTopic {
+            name: "orders".into(),
+            id: Uuid::from_u128(11),
+            internal: false,
+            partitions: vec![
+                // Healthy: full ISR, live leader.
+                PartitionSpec { partition: 0, leader: 1, leader_epoch: 0, replicas: vec![1, 2, 3], isr: vec![1, 2, 3] },
+                // ISR shrunk below the replica set: under-replicated.
+                PartitionSpec { partition: 1, leader: 1, leader_epoch: 0, replicas: vec![1, 2, 3], isr: vec![1] },
+                // No leader at all (clean-only failover waiting).
+                PartitionSpec { partition: 2, leader: -1, leader_epoch: 0, replicas: vec![1, 2, 3], isr: vec![1] },
+            ],
+            configs: Vec::new(),
+        });
+        let mut node = Node::open(&BrokerConfig::new(1, std::env::temp_dir().join("xk-metrics-unit")), 0).unwrap();
+        node.image = image;
+        let text = node.metrics_text();
+        assert!(text.contains("xkafka_under_replicated_partitions 2"),
+            "shrunk ISR and leaderless both count: {text}");
+        assert!(text.contains("xkafka_leaderless_partitions 1"), "{text}");
+        // A lone node elects itself immediately, so readiness reads 1;
+        // the candidate branch is covered by quorum_ready's definition.
+        assert!(text.contains("xkafka_quorum_ready 1"), "{text}");
     }
 
     #[test]

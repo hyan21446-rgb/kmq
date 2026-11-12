@@ -1341,6 +1341,22 @@ async fn metrics_port_serves_prometheus_gauges() {
         text.contains("xkafka_metadata_topics 1") || text.contains("xkafka_metadata_topics 2"),
         "image size gauge"
     );
+    assert!(text.contains("xkafka_under_replicated_partitions 0"), "healthy SLO gauge: {text}");
+    assert!(text.contains("xkafka_leaderless_partitions 0"), "healthy SLO gauge: {text}");
+    assert!(text.contains("xkafka_quorum_ready 1"), "a leadered node is ready: {text}");
+    // Liveness and readiness probes on the same port as the metrics.
+    for (path, want_status, want_body) in
+        [("/healthz", "200 OK", "ok"), ("/readyz", "200 OK", "ready")]
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {want_status}")), "{path}: {response}");
+        assert!(response.ends_with(&format!("{want_body}\n")), "{path}: {response}");
+    }
     broker.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
