@@ -61,6 +61,17 @@ pub enum MetadataRecord {
         topic: String,
         configs: Vec<(String, String)>,
     },
+    /// Reassign one partition's replica set (AlterReassignPartitions). The
+    /// new replicas start draining immediately; a staying leader keeps its
+    /// epoch, a departing leader is replaced by the first in-sync survivor
+    /// with a bumped epoch. A target set that would hand leadership to a
+    /// replica outside the ISR is dropped — the operator moves in two steps
+    /// (add, wait for ISR, remove) instead.
+    ReassignPartition {
+        topic: String,
+        partition: i32,
+        replicas: Vec<i32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +194,16 @@ impl MetadataRecord {
                     write_string(&mut out, value);
                 }
             }
+            Self::ReassignPartition {
+                topic,
+                partition,
+                replicas,
+            } => {
+                write_u8(&mut out, 7);
+                write_string(&mut out, topic);
+                write_i32(&mut out, *partition);
+                write_i32s(&mut out, replicas);
+            }
         }
         out
     }
@@ -266,6 +287,11 @@ impl MetadataRecord {
                 }
                 Self::AlterTopicConfigs { topic, configs }
             }
+            7 => Self::ReassignPartition {
+                topic: dec.read_string()?,
+                partition: dec.read_i32()?,
+                replicas: read_i32s(&mut dec)?,
+            },
             other => return Err(codec::ProtocolError(format!("unknown metadata record {other}"))),
         };
         Ok(record)
@@ -481,6 +507,47 @@ impl MetadataImage {
                     spec.isr = isr.clone();
                 }
             }
+            MetadataRecord::ReassignPartition {
+                topic,
+                partition,
+                replicas,
+            } => {
+                let Some(id) = self.names.get(topic).copied() else {
+                    return;
+                };
+                let Some(image) = self.topics.get_mut(&id) else {
+                    return;
+                };
+                let Some(spec) = image.partitions.get_mut(partition) else {
+                    return;
+                };
+                if replicas.is_empty() {
+                    return;
+                }
+                // Only replicas already in sync (or the staying leader) may
+                // hold leadership after the swap: a cold newcomer at LEO 0
+                // would serve an empty log and every committed offset would
+                // vanish. Empty intersection = drop the record; the operator
+                // reassigns in two steps instead.
+                let survivors: Vec<i32> = spec
+                    .isr
+                    .iter()
+                    .copied()
+                    .filter(|id| replicas.contains(id))
+                    .collect();
+                let leader_stays = replicas.contains(&spec.leader);
+                if survivors.is_empty() && !leader_stays {
+                    return;
+                }
+                if !leader_stays {
+                    // Promote the first in-sync survivor; the epoch bump
+                    // fences the deposed leader's in-flight writes.
+                    spec.leader = survivors[0];
+                    spec.leader_epoch += 1;
+                }
+                spec.isr = survivors;
+                spec.replicas = replicas.clone();
+            }
         }
     }
 
@@ -500,6 +567,121 @@ impl MetadataImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reassign_moves_replicas_and_keeps_a_caught_up_leader() {
+        let mut image = MetadataImage::default();
+        image.apply(&MetadataRecord::CreateTopic {
+            name: "orders".into(),
+            id: Uuid::from_u128(11),
+            internal: false,
+            partitions: vec![PartitionSpec {
+                partition: 0,
+                leader: 1,
+                leader_epoch: 3,
+                replicas: vec![1, 2, 3],
+                isr: vec![1, 2, 3],
+            }],
+            configs: Vec::new(),
+        });
+
+        // Broker 4 joins and broker 1 stays: the leader keeps its epoch, the
+        // newcomer is drained but not yet in-sync, the departed replica is
+        // gone from both lists.
+        image.apply(&MetadataRecord::ReassignPartition {
+            topic: "orders".into(),
+            partition: 0,
+            replicas: vec![1, 3, 4],
+        });
+        let spec = &image.topic_by_name("orders").unwrap().partitions[&0];
+        assert_eq!(spec.replicas, vec![1, 3, 4]);
+        assert_eq!(spec.leader, 1);
+        assert_eq!(spec.leader_epoch, 3, "a staying leader keeps its epoch");
+        assert_eq!(spec.isr, vec![1, 3]);
+
+        // Replay of the same target is a no-op.
+        image.apply(&MetadataRecord::ReassignPartition {
+            topic: "orders".into(),
+            partition: 0,
+            replicas: vec![1, 3, 4],
+        });
+        let spec = &image.topic_by_name("orders").unwrap().partitions[&0];
+        assert_eq!(spec.replicas, vec![1, 3, 4]);
+        assert_eq!(spec.isr, vec![1, 3]);
+    }
+
+    #[test]
+    fn reassign_promotes_an_isr_member_when_the_leader_leaves() {
+        let mut image = MetadataImage::default();
+        image.apply(&MetadataRecord::CreateTopic {
+            name: "orders".into(),
+            id: Uuid::from_u128(12),
+            internal: false,
+            partitions: vec![PartitionSpec {
+                partition: 0,
+                leader: 1,
+                leader_epoch: 0,
+                replicas: vec![1, 2],
+                isr: vec![1, 2],
+            }],
+            configs: Vec::new(),
+        });
+
+        // Broker 1 is being decommissioned: broker 2 (already in-sync) takes
+        // over with a bumped epoch, and the ISR keeps only the survivors.
+        image.apply(&MetadataRecord::ReassignPartition {
+            topic: "orders".into(),
+            partition: 0,
+            replicas: vec![2],
+        });
+        let spec = &image.topic_by_name("orders").unwrap().partitions[&0];
+        assert_eq!(spec.replicas, vec![2]);
+        assert_eq!(spec.leader, 2);
+        assert_eq!(spec.leader_epoch, 1);
+        assert_eq!(spec.isr, vec![2]);
+    }
+
+    #[test]
+    fn reassign_refuses_to_promote_a_cold_replica() {
+        let mut image = MetadataImage::default();
+        image.apply(&MetadataRecord::CreateTopic {
+            name: "orders".into(),
+            id: Uuid::from_u128(13),
+            internal: false,
+            partitions: vec![PartitionSpec {
+                partition: 0,
+                leader: 1,
+                leader_epoch: 0,
+                replicas: vec![1],
+                isr: vec![1],
+            }],
+            configs: Vec::new(),
+        });
+
+        // Moving [1] -> [2] in one step would hand leadership to a replica
+        // with an empty log: every offset already produced would vanish.
+        // The apply drops the record; the reassignment must go in two steps
+        // ([1] -> [1,2], wait for ISR, then -> [2]).
+        image.apply(&MetadataRecord::ReassignPartition {
+            topic: "orders".into(),
+            partition: 0,
+            replicas: vec![2],
+        });
+        let spec = &image.topic_by_name("orders").unwrap().partitions[&0];
+        assert_eq!(spec.replicas, vec![1], "cold-replica reassignment must not apply");
+        assert_eq!(spec.leader, 1);
+    }
+
+    #[test]
+    fn reassign_record_roundtrips() {
+        let record = MetadataRecord::ReassignPartition {
+            topic: "orders".into(),
+            partition: 0,
+            replicas: vec![2, 3, 4],
+        };
+        let decoded = MetadataRecord::decode(&record.encode()).unwrap();
+        assert_eq!(decoded, record);
+    }
 
     #[test]
     fn apply_roundtrip() {
