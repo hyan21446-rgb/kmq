@@ -2214,7 +2214,7 @@ mod tests {
             drop(log);
             shared.with_log(|log| {
                 log.append(&batch(b"payload"), 0)?;
-                log.sync()
+                log.flush()
             })
             .unwrap();
         }
