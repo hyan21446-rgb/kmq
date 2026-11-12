@@ -298,4 +298,31 @@ mod tests {
             results
         );
     }
+
+    #[test]
+    fn alter_reassign_partitions_roundtrip() {
+        let req = AlterReassignPartitionsRequest {
+            timeout_ms: 10_000,
+            topics: vec![AlterReassignTopic {
+                name: "orders".into(),
+                partitions: vec![AlterReassignPartition { index: 0, replicas: vec![1, 2, 3] }],
+            }],
+        };
+        assert_eq!(
+            decode_alter_reassign_partitions_request(0, &encode_alter_reassign_partitions_request(0, &req).unwrap()).unwrap(),
+            req
+        );
+        let resp = AlterReassignPartitionsResponse {
+            throttle_ms: 0,
+            results: vec![AlterReassignResult {
+                name: "orders".into(),
+                index: 0,
+                error_code: NONE,
+            }],
+        };
+        assert_eq!(
+            decode_alter_reassign_partitions_response(0, &encode_alter_reassign_partitions_response(0, &resp).unwrap()).unwrap(),
+            resp
+        );
+    }
 }

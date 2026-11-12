@@ -94,6 +94,132 @@ pub struct DescribeClusterResponse {
     pub cluster_authorized_operations: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterReassignPartition {
+    pub index: i32,
+    pub replicas: Vec<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterReassignTopic {
+    pub name: String,
+    pub partitions: Vec<AlterReassignPartition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterReassignPartitionsRequest {
+    pub timeout_ms: i32,
+    pub topics: Vec<AlterReassignTopic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterReassignResult {
+    pub name: String,
+    pub index: i32,
+    pub error_code: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterReassignPartitionsResponse {
+    pub throttle_ms: i32,
+    pub results: Vec<AlterReassignResult>,
+}
+
+/// AlterReassignPartitions (api 45, v0 — xkafka subset: target replica
+/// lists per partition; no directory-move fields).
+pub fn encode_alter_reassign_partitions_request(
+    version: i16,
+    req: &AlterReassignPartitionsRequest,
+) -> Result<Vec<u8>> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_i32(&mut out, req.timeout_ms);
+    write_array_len(&mut out, req.topics.len());
+    for topic in &req.topics {
+        write_string(&mut out, &topic.name);
+        write_array_len(&mut out, topic.partitions.len());
+        for partition in &topic.partitions {
+            write_i32(&mut out, partition.index);
+            write_array_len(&mut out, partition.replicas.len());
+            for replica in &partition.replicas {
+                write_i32(&mut out, *replica);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_alter_reassign_partitions_request(
+    version: i16,
+    buf: &[u8],
+) -> Result<AlterReassignPartitionsRequest> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let timeout_ms = dec.read_i32()?;
+    let topic_count = dec.read_array_len()?;
+    let mut topics = Vec::new();
+    for _ in 0..topic_count {
+        let name = dec.read_string()?;
+        let partition_count = dec.read_array_len()?;
+        let mut partitions = Vec::new();
+        for _ in 0..partition_count {
+            let index = dec.read_i32()?;
+            let replica_count = dec.read_array_len()?;
+            let mut replicas = Vec::with_capacity(replica_count);
+            for _ in 0..replica_count {
+                replicas.push(dec.read_i32()?);
+            }
+            partitions.push(AlterReassignPartition { index, replicas });
+        }
+        topics.push(AlterReassignTopic { name, partitions });
+    }
+    finish(&dec)?;
+    Ok(AlterReassignPartitionsRequest { timeout_ms, topics })
+}
+
+pub fn encode_alter_reassign_partitions_response(
+    version: i16,
+    resp: &AlterReassignPartitionsResponse,
+) -> Result<Vec<u8>> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut out = Vec::new();
+    write_i32(&mut out, resp.throttle_ms);
+    write_array_len(&mut out, resp.results.len());
+    for result in &resp.results {
+        write_string(&mut out, &result.name);
+        write_i32(&mut out, result.index);
+        write_i16(&mut out, result.error_code);
+    }
+    Ok(out)
+}
+
+pub fn decode_alter_reassign_partitions_response(
+    version: i16,
+    buf: &[u8],
+) -> Result<AlterReassignPartitionsResponse> {
+    if version != 0 {
+        return Err(unsupported(version));
+    }
+    let mut dec = Decoder::new(buf);
+    let throttle_ms = dec.read_i32()?;
+    let count = dec.read_array_len()?;
+    let mut results = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = dec.read_string()?;
+        let index = dec.read_i32()?;
+        let error_code = dec.read_i16()?;
+        results.push(AlterReassignResult { name, index, error_code });
+    }
+    finish(&dec)?;
+    Ok(AlterReassignPartitionsResponse { throttle_ms, results })
+}
+
 /// DescribeCluster (api 60, v0 — not flexible).
 pub fn encode_describe_cluster_request(version: i16, req: &DescribeClusterRequest) -> Result<Vec<u8>> {
     if version != 0 {
