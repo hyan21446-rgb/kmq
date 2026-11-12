@@ -1345,9 +1345,12 @@ async fn metrics_port_serves_prometheus_gauges() {
     assert!(text.contains("xkafka_leaderless_partitions 0"), "healthy SLO gauge: {text}");
     assert!(text.contains("xkafka_quorum_ready 1"), "a leadered node is ready: {text}");
     // Liveness and readiness probes on the same port as the metrics.
-    for (path, want_status, want_body) in
-        [("/healthz", "200 OK", "ok"), ("/readyz", "200 OK", "ready")]
-    {
+    for (path, want_status, want_body) in [
+        ("/healthz", "200 OK", "ok"),
+        ("/readyz", "200 OK", "ready"),
+        // Dashboard: server-rendered HTML carries the topic and probes note.
+        ("/", "200 OK", "read-only view"),
+    ] {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await.unwrap();
         let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -1355,7 +1358,13 @@ async fn metrics_port_serves_prometheus_gauges() {
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with(&format!("HTTP/1.1 {want_status}")), "{path}: {response}");
-        assert!(response.ends_with(&format!("{want_body}\n")), "{path}: {response}");
+        // "/" answers text/html (ends with </html>), probes text/plain.
+        if path == "/" {
+            assert!(response.contains("Content-Type: text/html"), "{response:.200}");
+            assert!(response.contains("orders"), "topic table on the page: {response:.400}");
+        } else {
+            assert!(response.ends_with(&format!("{want_body}\n")), "{path}: {response}");
+        }
     }
     broker.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

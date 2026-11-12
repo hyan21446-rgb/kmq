@@ -430,6 +430,121 @@ impl Node {
     /// need hot-path instrumentation (records in/out) are deliberately out of
     /// scope until the data plane grows them; everything here is derivable
     /// from existing state at scrape time.
+    /// The read-only operator dashboard served at `GET /` on the
+    /// metrics port: one server-rendered HTML snapshot, no JavaScript,
+    /// no external assets (this tree stays fully offline), auto-refresh
+    /// via meta tag. Mutations stay on the CLI — the page never holds
+    /// write power.
+    pub(crate) fn dashboard_html(&mut self) -> String {
+        let role = match self.raft.role() {
+            xkafka_raft::Role::Leader => "leader",
+            xkafka_raft::Role::Follower => "follower",
+            xkafka_raft::Role::Candidate => "candidate",
+        };
+        let under_replicated: usize = self
+            .image
+            .topics
+            .values()
+            .flat_map(|t| t.partitions.values())
+            .filter(|p| p.isr.len() < p.replicas.len())
+            .count();
+        let leaderless: usize = self
+            .image
+            .topics
+            .values()
+            .flat_map(|t| t.partitions.values())
+            .filter(|p| p.leader < 0)
+            .count();
+        let mut html = String::new();
+        html.push_str("<!DOCTYPE html>\n<html><head>\n<meta charset=\"utf-8\">\n");
+        // auto-refresh every 5s: a landing page, not a live stream.
+        html.push_str("<meta http-equiv=\"refresh\" content=\"5\"><!-- auto-refresh -->\n");
+        html.push_str("<title>xkafka broker ");
+        html.push_str(&self.id.to_string());
+        html.push_str("</title>\n<style>\n");
+        html.push_str("body{font-family:system-ui,sans-serif;margin:2rem;color:#1a1a2e;background:#fafafa}\n");
+        html.push_str("h1{font-size:1.4rem} h2{font-size:1.1rem;margin-top:2rem}\n");
+        html.push_str(".cards{display:flex;gap:1rem;flex-wrap:wrap}\n");
+        html.push_str(".card{border:1px solid #ddd;border-radius:8px;padding:.8rem 1.2rem;background:#fff;min-width:9rem}\n");
+        html.push_str(".card b{display:block;font-size:1.6rem}\n.bad{color:#b00020}.ok{color:#0a7d32}\n");
+        html.push_str("table{border-collapse:collapse;margin-top:.6rem;background:#fff}\n");
+        html.push_str("td,th{border:1px solid #ddd;padding:.35rem .8rem;font-size:.9rem;text-align:left}\n");
+        html.push_str("</style>\n</head><body>\n<h1>xkafka — node ");
+        html.push_str(&self.id.to_string());
+        html.push_str(" <small>(");
+        html.push_str(role);
+        html.push_str(", term ");
+        html.push_str(&self.raft.term().to_string());
+        html.push_str(", commit ");
+        html.push_str(&self.raft.commit_index().to_string());
+        html.push_str(")</small></h1>\n");
+        // SLO cards: the three numbers an operator scans first.
+        html.push_str("<div class=\"cards\">\n");
+        let card = |html: &mut String, label: &str, value: usize, bad: bool| {
+            html.push_str("<div class=\"card\"><span>");
+            html.push_str(label);
+            html.push_str("</span><b class=\"");
+            html.push_str(if bad { "bad" } else { "ok" });
+            html.push_str("\">");
+            html.push_str(&value.to_string());
+            html.push_str("</b></div>\n");
+        };
+        card(&mut html, "under-replicated", under_replicated, under_replicated > 0);
+        card(&mut html, "leaderless", leaderless, leaderless > 0);
+        card(&mut html, "quorum ready", usize::from(self.quorum_ready()), !self.quorum_ready());
+        card(&mut html, "topics", self.image.topics.len(), false);
+        card(&mut html, "brokers", self.image.brokers.len(), false);
+        card(&mut html, "groups", self.groups.group_count(), false);
+        card(&mut html, "txn active", self.txns.active_count(), false);
+        html.push_str("</div>\n");
+        // Broker roster.
+        html.push_str("<h2>brokers</h2>\n<table><tr><th>id</th><th>address</th><th>rack</th></tr>\n");
+        for broker in self.image.brokers.values() {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}:{}</td><td>{}</td></tr>\n",
+                broker.id,
+                html_escape(&broker.host),
+                broker.port,
+                broker.rack.as_deref().map(html_escape).unwrap_or_default()
+            ));
+        }
+        html.push_str("</table>\n");
+        // Partitions with health flags — the meat of the page.
+        html.push_str("<h2>partitions</h2>\n<table><tr><th>topic</th><th>p</th><th>leader</th><th>epoch</th><th>isr/replicas</th><th>leo</th><th>hw</th><th>state</th></tr>\n");
+        for topic in self.image.topics.values() {
+            for (partition, spec) in &topic.partitions {
+                let (leo, hw) = self
+                    .logs
+                    .get(&topic.name, *partition)
+                    .map(|log| (log.leo(), log.high_watermark()))
+                    .unwrap_or((0, 0));
+                let state = if spec.leader < 0 {
+                    "LEADERLESS"
+                } else if spec.isr.len() < spec.replicas.len() {
+                    "UNDER-REPLICATED"
+                } else {
+                    "ok"
+                };
+                html.push_str(&format!(
+                    "<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}/{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td></tr>\n",
+                    html_escape(&topic.name),
+                    if topic.internal { " <small>(internal)</small>" } else { "" },
+                    *partition,
+                    if spec.leader < 0 { "-".to_string() } else { spec.leader.to_string() },
+                    spec.leader_epoch,
+                    spec.isr.len(),
+                    spec.replicas.len(),
+                    leo,
+                    hw,
+                    if state == "ok" { "ok" } else { "bad" },
+                    state,
+                ));
+            }
+        }
+        html.push_str("</table>\n<p><small>read-only view — mutations go through xkafka-admin; probes: /metrics /healthz /readyz</small></p>\n</body></html>\n");
+        html
+    }
+
     /// Readiness: this node knows who leads the metadata quorum (itself
     /// or a peer). A candidate is mid-election and cannot trust its
     /// routes — the load balancer's cue to stop sending traffic.
@@ -3856,6 +3971,24 @@ pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Minimal HTML escaping for server-rendered strings. Topic names are
+/// validated on create, but this page also prints broker hosts and rack
+/// strings from the metadata log — never trust a peer's string field
+/// to be markup-free.
+pub(crate) fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&#34;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5681,6 +5814,43 @@ mod tests {
         assert_eq!(node.image.topic_by_name("orders").unwrap().partitions[&0].isr, vec![1, 2, 3]);
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dashboard_renders_state_health_and_escapes_topic_names() {
+        let mut image = MetadataImage::default();
+        image.apply(&MetadataRecord::CreateTopic {
+            name: "orders".into(),
+            id: Uuid::from_u128(11),
+            internal: false,
+            partitions: vec![
+                PartitionSpec { partition: 0, leader: 1, leader_epoch: 0, replicas: vec![1, 2, 3], isr: vec![1, 2, 3] },
+                PartitionSpec { partition: 1, leader: -1, leader_epoch: 0, replicas: vec![1, 2, 3], isr: vec![1] },
+                // Led but shrunk: leader alive, ISR below replicas.
+                PartitionSpec { partition: 2, leader: 2, leader_epoch: 0, replicas: vec![1, 2, 3], isr: vec![2] },
+            ],
+            configs: Vec::new(),
+        });
+        image.apply(&MetadataRecord::CreateTopic {
+            // A hostile name: must arrive in the HTML escaped, not live.
+            name: "a<b>&c".into(),
+            id: Uuid::from_u128(12),
+            internal: false,
+            partitions: vec![PartitionSpec { partition: 0, leader: 1, leader_epoch: 0, replicas: vec![1], isr: vec![1] }],
+            configs: Vec::new(),
+        });
+        let mut node = Node::open(&BrokerConfig::new(1, std::env::temp_dir().join("xk-dash-unit")), 0).unwrap();
+        node.image = image;
+        let html = node.dashboard_html();
+        assert!(html.starts_with("<!DOCTYPE html>"), "{html:.120}");
+        assert!(html.contains("<title>xkafka"), "{html:.200}");
+        assert!(html.contains("auto-refresh"), "meta refresh present");
+        assert!(html.contains("orders"), "{html:.400}");
+        assert!(html.contains("LEADERLESS"), "leaderless partition is flagged: {html:.400}");
+        assert!(html.contains("UNDER-REPLICATED"), "shrunk ISR is flagged");
+        assert!(html.contains("a&lt;b&gt;&amp;c"), "hostile name escaped: {html:.600}");
+        assert!(!html.contains("a<b>"), "no raw markup injection");
+        assert!(html.contains("under-replicated"), "SLO label present");
     }
 
     #[test]

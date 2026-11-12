@@ -333,6 +333,11 @@ impl Broker {
                         let (status, body, content_type) = if first_line.starts_with("GET /metrics") {
                             let text = node.lock().await.metrics_text();
                             ("200 OK", text, "text/plain; version=0.0.4")
+                        } else if first_line.starts_with("GET / HTTP") || first_line == "GET /" {
+                            // The operator dashboard: server-rendered,
+                            // read-only, same binding as metrics.
+                            let html = node.lock().await.dashboard_html();
+                            ("200 OK", html, "text/html; charset=utf-8")
                         } else if first_line.starts_with("GET /healthz") {
                             ("200 OK", "ok\n".to_string(), "text/plain")
                         } else if first_line.starts_with("GET /readyz") {
