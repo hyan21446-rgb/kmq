@@ -5,6 +5,7 @@ use crate::api::{self, supported_apis};
 use crate::codec::{
     self, write_array_len, write_bool, write_compact_array_len, write_compact_nullable_string,
     write_compact_string, write_i16, write_i32, write_i64, write_i8, write_compact_nullable_bytes,
+    write_bytes,
     write_nullable_string, write_string, write_tags, write_uuid, Decoder, Result,
 };
 
@@ -423,6 +424,9 @@ pub struct SaslAuthenticateRequest {
 pub struct SaslAuthenticateResponse {
     pub error_code: i16,
     pub error_message: Option<String>,
+    /// Server-to-client SASL payload (SCRAM server-first / server-final).
+    /// Empty for PLAIN.
+    pub auth_bytes: Vec<u8>,
     pub session_lifetime_ms: i64,
 }
 
@@ -453,6 +457,7 @@ pub fn encode_sasl_authenticate_response(version: i16, resp: &SaslAuthenticateRe
     let mut out = Vec::new();
     write_i16(&mut out, resp.error_code);
     write_nullable_string(&mut out, resp.error_message.as_deref());
+    write_bytes(&mut out, &resp.auth_bytes);
     write_i64(&mut out, resp.session_lifetime_ms);
     Ok(out)
 }
@@ -464,9 +469,10 @@ pub fn decode_sasl_authenticate_response(version: i16, buf: &[u8]) -> Result<Sas
     let mut dec = Decoder::new(buf);
     let error_code = dec.read_i16()?;
     let error_message = dec.read_nullable_string()?;
+    let auth_bytes = dec.read_bytes()?;
     let session_lifetime_ms = dec.read_i64()?;
     finish(&dec)?;
-    Ok(SaslAuthenticateResponse { error_code, error_message, session_lifetime_ms })
+    Ok(SaslAuthenticateResponse { error_code, error_message, auth_bytes, session_lifetime_ms })
 }
 
 pub fn encode_api_versions_request(version: i16, req: &ApiVersionsRequest) -> Result<Vec<u8>> {

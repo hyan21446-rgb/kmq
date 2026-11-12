@@ -891,6 +891,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                 &SaslAuthenticateResponse {
                                     error_code: code,
                                     error_message: message,
+                                    auth_bytes: Vec::new(),
                                     session_lifetime_ms: 0,
                                 },
                             )

@@ -106,6 +106,9 @@ mod tests {
         let resp = SaslAuthenticateResponse {
             error_code: SASL_AUTHENTICATION_FAILED,
             error_message: Some("bad credentials".into()),
+            // The server->client SASL payload (SCRAM server-first /
+            // server-final). Empty for PLAIN, but the field is on the wire.
+            auth_bytes: b"r=abc123,s=AQID,i=4096".to_vec(),
             session_lifetime_ms: 0,
         };
         let encoded = encode_sasl_authenticate_response(1, &resp).unwrap();
