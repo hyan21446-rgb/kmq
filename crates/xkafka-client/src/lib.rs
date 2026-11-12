@@ -77,6 +77,60 @@ pub struct ProduceResult {
     pub base_offset: i64,
 }
 
+
+/// RFC 4648 base64 encode/decode (SCRAM payloads).
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) as usize & 63] as char);
+        out.push(TABLE[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(triple >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[triple as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a') as u32 + 26),
+            b'0'..=b'9' => Some((byte - b'0') as u32 + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let significant = chunk.iter().take_while(|byte| **byte != b'=').count();
+        if 4 - significant > 2 || chunk[significant..].iter().any(|byte| *byte != b'=') {
+            return None;
+        }
+        let mut triple = 0u32;
+        for byte in &chunk[..significant] {
+            triple = (triple << 6) | value(*byte)?;
+        }
+        triple <<= 6 * (4 - significant);
+        out.push((triple >> 16) as u8);
+        if significant >= 3 {
+            out.push((triple >> 8) as u8);
+        }
+        if significant >= 4 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
+}
 fn err(message: impl Into<String>) -> ClientError {
     ClientError(message.into())
 }
@@ -180,6 +234,110 @@ impl Client {
             return Err(err(resp.error_message.unwrap_or_else(|| format!("sasl error {}", resp.error_code))));
         }
         Ok(())
+    }
+
+    /// SCRAM-SHA-256 login (RFC 5802): two SASL_AUTHENTICATE exchanges.
+    /// The client verifies the server-final signature too — a wrong server
+    /// fails the login instead of quietly continuing.
+    pub async fn sasl_scram(&mut self, username: &str, password: &str) -> Result<()> {
+        use hmac::{Hmac, Mac};
+        use sha2::{Digest, Sha256};
+        type HmacSha256 = Hmac<Sha256>;
+        fn hmac_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
+            let mut mac = HmacSha256::new_from_slice(key).expect("hmac takes any key");
+            mac.update(data);
+            mac.finalize().into_bytes().into()
+        }
+        let handshake = encode_sasl_handshake_request(
+            1,
+            &SaslHandshakeRequest { mechanism: "SCRAM-SHA-256".into() },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self.call(SASL_HANDSHAKE, 1, &handshake).await?;
+        let resp = decode_sasl_handshake_response(1, &raw).map_err(|e| err(e.to_string()))?;
+        if resp.error_code != NONE {
+            return Err(err(format!("sasl handshake error {}", resp.error_code)));
+        }
+        // client-first: bare part is pinned for the AuthMessage later.
+        let cnonce = self.stream_nonce();
+        let client_first = format!("n,,n={username},r={cnonce}");
+        let auth = encode_sasl_authenticate_request(
+            1,
+            &SaslAuthenticateRequest { auth_bytes: client_first.clone().into_bytes() },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self.call(SASL_AUTHENTICATE, 1, &auth).await?;
+        let resp = decode_sasl_authenticate_response(1, &raw).map_err(|e| err(e.to_string()))?;
+        if resp.error_code != NONE {
+            return Err(err(resp.error_message.unwrap_or_else(|| "sasl error".into())));
+        }
+        let server_first = String::from_utf8(resp.auth_bytes)
+            .map_err(|_| err("scram server-first not utf-8"))?;
+        let mut attributes = server_first.split(',');
+        let combined_nonce = attributes
+            .next()
+            .and_then(|attr| attr.strip_prefix("r="))
+            .ok_or_else(|| err("scram server-first missing nonce"))?
+            .to_string();
+        let salt_b64 = attributes
+            .next()
+            .and_then(|attr| attr.strip_prefix("s="))
+            .ok_or_else(|| err("scram server-first missing salt"))?;
+        let iterations: u32 = attributes
+            .next()
+            .and_then(|attr| attr.strip_prefix("i="))
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| err("scram server-first missing iterations"))?;
+        if !combined_nonce.starts_with(&cnonce) {
+            return Err(err("scram server nonce does not extend the client nonce"));
+        }
+        // SaltedPassword via PBKDF2-HMAC-SHA256 (32 bytes).
+        let salt = base64_decode(salt_b64).ok_or_else(|| err("scram salt not base64"))?;
+        let mut salted = [0u8; 32];
+        pbkdf2::pbkdf2::<HmacSha256>(password.as_bytes(), &salt, iterations, &mut salted)
+            .map_err(|e| err(e.to_string()))?;
+        let final_without_proof = format!("c=biws,r={combined_nonce}");
+        let auth_message = format!("{},{},{}", &client_first[3..], server_first, final_without_proof);
+        let client_key = hmac_bytes(&salted, b"Client Key");
+        let client_signature = hmac_bytes(&Sha256::digest(client_key), auth_message.as_bytes());
+        let proof: Vec<u8> = client_key.iter().zip(client_signature).map(|(k, s)| k ^ s).collect();
+        let client_final = format!("{final_without_proof},p={}", base64_encode(&proof));
+        let auth = encode_sasl_authenticate_request(
+            1,
+            &SaslAuthenticateRequest { auth_bytes: client_final.into_bytes() },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self.call(SASL_AUTHENTICATE, 1, &auth).await?;
+        let resp = decode_sasl_authenticate_response(1, &raw).map_err(|e| err(e.to_string()))?;
+        if resp.error_code != NONE {
+            return Err(err(resp.error_message.unwrap_or_else(|| "sasl error".into())));
+        }
+        // Verify the server signature: v=HMAC(ServerKey, AuthMessage).
+        let server_final = String::from_utf8(resp.auth_bytes)
+            .map_err(|_| err("scram server-final not utf-8"))?;
+        let signature = server_final
+            .strip_prefix("v=")
+            .ok_or_else(|| err("scram server-final missing signature"))?;
+        let server_key = hmac_bytes(&salted, b"Server Key");
+        let expected = base64_encode(&hmac_bytes(&server_key, auth_message.as_bytes()));
+        if signature != expected {
+            return Err(err("scram server signature mismatch"));
+        }
+        Ok(())
+    }
+
+    /// A printable nonce; distinct per call via a process-wide counter.
+    fn stream_nonce(&self) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        base64_encode(&(nanos ^ count.wrapping_mul(0x9e3779b97f4a7c15)).to_le_bytes())
+            .trim_end_matches('=')
+            .to_string()
     }
 
     pub fn addr(&self) -> &str {

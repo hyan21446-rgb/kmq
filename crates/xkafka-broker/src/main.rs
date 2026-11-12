@@ -17,6 +17,30 @@ async fn main() {
                 config.election_ticks = need(&mut args, "--election-ticks").parse().expect("election ticks")
             }
             "--voter" => config.voters.push(parse_voter(&need(&mut args, "--voter"))),
+            "--sasl-scram-file" => {
+                config.sasl_scram_file =
+                    Some(std::path::PathBuf::from(need(&mut args, "--sasl-scram-file")));
+            }
+            "--make-scram" => {
+                // Credential generator: prints one file line for the user,
+                // password read from stdin (never an argv — it would land in
+                // shell history and process listings).
+                let user = need(&mut args, "--make-scram");
+                let mut password = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut password)
+                    .expect("read password from stdin");
+                let password = password.trim_end_matches(['\r', '\n']);
+                let salt = xkafka_broker::scram_salt();
+                let credential = xkafka_broker::scram_credential(password.as_bytes(), &salt, 4096);
+                println!(
+                    "{user}:{}:{}:{}:{}",
+                    credential.iterations,
+                    xkafka_broker::scram_base64(&credential.salt),
+                    xkafka_broker::scram_base64(&credential.stored_key),
+                    xkafka_broker::scram_base64(&credential.server_key)
+                );
+                return;
+            }
             "--disk-reserve-bytes" => {
                 config.disk_reserve_bytes = need(&mut args, "--disk-reserve-bytes")
                     .parse()
@@ -37,7 +61,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N"
+                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N --sasl-scram-file PATH --make-scram USER < password"
                 );
                 return;
             }

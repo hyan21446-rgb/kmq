@@ -9,6 +9,26 @@
 mod node;
 mod data_plane;
 mod routing;
+mod scram;
+
+pub use scram::{
+    base64_encode as scram_base64, credential_for as scram_credential,
+    parse_credential_line as scram_parse_credential_line,
+};
+
+/// Random salt for --make-scram (16 bytes, base64).
+pub fn scram_salt() -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(16);
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    for _ in 0..16 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        bytes.push((state >> 33) as u8 ^ scram::fresh_nonce().as_bytes().first().copied().unwrap_or(0));
+    }
+    bytes
+}
 use data_plane::DataPlane;
 
 use std::collections::{BTreeSet, HashMap};
@@ -43,7 +63,7 @@ use xkafka_protocol::{
     encode_request_header, encode_response, encode_simple_error,
     frame, supported_apis, FetchPartition, FetchRequest, FetchTopic, ProducePartition, ProduceRequest,
     ProduceTopic, RaftMessage, RequestHeader, SimpleErrorResponse,
-    decode_sasl_authenticate_request, decode_sasl_authenticate_response,
+    decode_sasl_authenticate_request,
     decode_sasl_handshake_request, encode_sasl_authenticate_response, encode_sasl_handshake_response,
     SaslAuthenticateResponse, SaslHandshakeResponse, SASL_AUTHENTICATE, SASL_HANDSHAKE,
     SASL_AUTHENTICATION_FAILED, UNKNOWN_SASL_MECHANISM,
@@ -133,6 +153,9 @@ pub struct BrokerConfig {
     /// inter-broker traffic (Raft, ISR reports, replica fetches) stays
     /// exempt — same posture as Kafka's PLAINTEXT inter-broker listener.
     pub sasl_plain_users: Vec<(String, String)>,
+    /// SCRAM-SHA-256 credential file: `user:iterations:salt_b64:
+    /// stored_key_b64:server_key_b64` per line (see --make-scram).
+    pub sasl_scram_file: Option<PathBuf>,
     /// Per-connection client byte quota per second (request + response
     /// frames against one budget); 0 disables. Inter-broker traffic is
     /// never throttled.
@@ -189,6 +212,7 @@ impl BrokerConfig {
             snapshot_interval: 1000,
             metrics_port: None,
             sasl_plain_users: Vec::new(),
+            sasl_scram_file: None,
             quota_client_bytes_per_sec: 0,
             tls_cert: None,
             tls_key: None,
@@ -295,6 +319,17 @@ impl Broker {
         let accept_tasks = tasks.clone();
         let accept_inflight = inflight.clone();
         let sasl_users: Arc<Vec<(String, String)>> = Arc::new(config.sasl_plain_users.clone());
+        let sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>> =
+            Arc::new(match &config.sasl_scram_file {
+                Some(path) => std::fs::read_to_string(path)
+                    .map_err(|e| BrokerError(format!("--sasl-scram-file {path:?}: {e}")))?
+                    .lines()
+                    .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                    .map(crate::scram::parse_credential_line)
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| BrokerError("--sasl-scram-file: malformed line".into()))?,
+                None => Default::default(),
+            });
         let quota_limit = config.quota_client_bytes_per_sec;
         let tls: Option<Arc<TlsSuite>> = match (&config.tls_cert, &config.tls_key) {
             (Some(cert), Some(key)) => load_tls_suite(cert, key)
@@ -308,7 +343,7 @@ impl Broker {
         let tick_ms = config.tick_ms.max(10);
         let accept_tls = tls.clone();
         tasks.lock().await.push(tokio::spawn(async move {
-            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), quota_limit, accept_tls).await;
+            accept_loop(listener, accept_node, io, accept_stop, accept_notify, accept_tasks, accept_inflight, sasl_users.clone(), sasl_scram_creds.clone(), quota_limit, accept_tls).await;
         }));
         let replica_node=node.clone();let replica_io=broker.io.clone();let replica_stop=stop.clone();
         let replica_tls = tls.clone();
@@ -460,6 +495,7 @@ async fn accept_loop(
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
+    sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>>,
     quota_limit: u64,
     tls: Option<Arc<TlsSuite>>,
 ) {
@@ -477,6 +513,7 @@ async fn accept_loop(
                 let notify = notify.clone();
                 let inflight = inflight.clone();
                 let sasl_users = sasl_users.clone();
+                let sasl_scram_creds = sasl_scram_creds.clone();
                 let quota_limit = quota_limit;
                 let tls = tls.clone();
                 let handle = tokio::spawn(async move {
@@ -486,14 +523,14 @@ async fn accept_loop(
                     let _ = match tls.as_ref() {
                         Some(suite) => match suite.acceptor.accept(stream).await {
                             Ok(tls_stream) => {
-                                serve(tls_stream, node, io, stop, notify, inflight, sasl_users, quota_limit, tls.clone()).await
+                                serve(tls_stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), quota_limit, tls.clone()).await
                             }
                             Err(error) => {
                                 eprintln!("xkafka-broker tls handshake failed: {error}");
                                 Ok(())
                             }
                         },
-                        None => serve(stream, node, io, stop, notify, inflight, sasl_users, quota_limit, tls).await,
+                        None => serve(stream, node, io, stop, notify, inflight, sasl_users, sasl_scram_creds.clone(), quota_limit, tls).await,
                     };
                 });
                 tasks.lock().await.push(handle);
@@ -802,6 +839,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     notify: Arc<Notify>,
     inflight: Arc<Mutex<BTreeSet<i32>>>,
     sasl_users: Arc<Vec<(String, String)>>,
+    sasl_scram_creds: Arc<std::collections::HashMap<String, crate::scram::ScramCredential>>,
     quota_limit: u64,
     tls: Option<Arc<TlsSuite>>,
 ) -> Result<(), BrokerError> {
@@ -819,7 +857,12 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // gate never touches the Node mutex (the data plane must stay
     // independent of it — see ordinary_produce_bypasses_node_mutex).
     let sasl_users = &sasl_users[..];
-    let mut authenticated = sasl_users.is_empty();
+    let mut authenticated = sasl_users.is_empty() && sasl_scram_creds.is_empty();
+    // Set on successful auth; the ACL layer (see authorize docs) consumes
+    // it. ANONYMOUS covers the no-auth passthrough default.
+    let mut _principal = if authenticated { Some("ANONYMOUS".to_string()) } else { None };
+    let mut sasl_mechanism: Option<String> = None;
+    let mut scram_session: Option<crate::scram::ScramServer> = None;
     let mut classified = false;
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -860,10 +903,20 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 SASL_HANDSHAKE => {
                     let response = match decode_sasl_handshake_request(header.api_version, body) {
                         Ok(req) => {
-                            let code = if req.mechanism == "PLAIN" { NONE } else { UNKNOWN_SASL_MECHANISM };
+                            let mut mechanisms = Vec::new();
+                            if !sasl_users.is_empty() {
+                                mechanisms.push("PLAIN".to_string());
+                            }
+                            if !sasl_scram_creds.is_empty() {
+                                mechanisms.push("SCRAM-SHA-256".to_string());
+                            }
+                            let code = if mechanisms.contains(&req.mechanism) { NONE } else { UNKNOWN_SASL_MECHANISM };
+                            if code == NONE {
+                                sasl_mechanism = Some(req.mechanism);
+                            }
                             encode_sasl_handshake_response(
                                 header.api_version,
-                                &SaslHandshakeResponse { error_code: code, mechanisms: vec!["PLAIN".into()] },
+                                &SaslHandshakeResponse { error_code: code, mechanisms },
                             )
                         }
                         Err(_) => break,
@@ -880,32 +933,57 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 SASL_AUTHENTICATE => {
                     let response = match decode_sasl_authenticate_request(header.api_version, body) {
                         Ok(req) => {
-                            let ok = sasl_plain_ok(&sasl_users, &req.auth_bytes);
-                            let (code, message) = if ok {
-                                (NONE, None)
-                            } else {
-                                (SASL_AUTHENTICATION_FAILED, Some("authentication failed".to_string()))
+                            let outcome = match sasl_mechanism.as_deref() {
+                                Some("SCRAM-SHA-256") => scram_exchange(
+                                    &sasl_scram_creds,
+                                    scram_session.take(),
+                                    &req.auth_bytes,
+                                ),
+                                _ => {
+                                    // PLAIN and the degenerate no-handshake path
+                                    // (clients that skip straight to auth).
+                                    match sasl_plain_ok(&sasl_users, &req.auth_bytes) {
+                                        Some(user) => SaslOutcome::Done(user),
+                                        None => SaslOutcome::Failed,
+                                    }
+                                }
+                            };
+                            let (code, message, payload, done) = match outcome {
+                                SaslOutcome::Done(user) => {
+                                    _principal = Some(user);
+                                    (NONE, None, Vec::new(), true)
+                                }
+                                SaslOutcome::Signed(user, payload) => {
+                                    _principal = Some(user);
+                                    (NONE, None, payload, true)
+                                }
+                                SaslOutcome::Continue(payload, session) => {
+                                    scram_session = Some(session);
+                                    (NONE, None, payload, false)
+                                }
+                                SaslOutcome::Failed => {
+                                    (SASL_AUTHENTICATION_FAILED, Some("authentication failed".to_string()), Vec::new(), false)
+                                }
                             };
                             encode_sasl_authenticate_response(
                                 header.api_version,
                                 &SaslAuthenticateResponse {
                                     error_code: code,
                                     error_message: message,
-                                    auth_bytes: Vec::new(),
+                                    auth_bytes: payload,
                                     session_lifetime_ms: 0,
                                 },
                             )
+                            .map(|bytes| (bytes, done))
                         }
                         Err(_) => break,
                     };
                     match response {
-                        Ok(bytes) => {
+                        Ok((bytes, done)) => {
                             if write_response(&mut stream, header.api_key, header.api_version,
                                 header.correlation_id, &bytes).await.is_err() { break; }
-                            if let Ok(resp) = decode_sasl_authenticate_response(header.api_version, &bytes) {
-                                if resp.error_code == NONE {
-                                    authenticated = true;
-                                }
+                            if done {
+                                authenticated = true;
                             }
                             continue;
                         }
@@ -1187,18 +1265,72 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// PLAIN auth bytes: `authzid \0 authcid \0 passwd [\0]` (authzid ignored).
 /// Every table entry is compared (no early exit) to avoid leaking which
 /// prefix matched.
-fn sasl_plain_ok(users: &[(String, String)], auth_bytes: &[u8]) -> bool {
+enum SaslOutcome {
+    Done(String),
+    /// Authentication finished; the payload is the SCRAM server-final.
+    Signed(String, Vec<u8>),
+    Continue(Vec<u8>, crate::scram::ScramServer),
+    Failed,
+}
+
+/// One SASL_AUTHENTICATE exchange under SCRAM: the first call carries
+/// client-first (-> server-first in auth_bytes, session kept for the
+/// second round), the second carries client-final (-> server-final).
+fn scram_exchange(
+    creds: &std::collections::HashMap<String, crate::scram::ScramCredential>,
+    session: Option<crate::scram::ScramServer>,
+    payload: &[u8],
+) -> SaslOutcome {
+    use crate::scram::ScramServer;
+    match session {
+        None => {
+            // client-first: `n,,n=user,r=cnonce` — the user must exist to
+            // even start (no fake-salt anti-enumeration; documented gap).
+            let text = std::str::from_utf8(payload).ok();
+            let username = text.and_then(|text| {
+                text.strip_prefix("n,,")
+                    .and_then(|bare| bare.split(',').next())
+                    .and_then(|attr| attr.strip_prefix("n="))
+            });
+            let Some(username) = username else { return SaslOutcome::Failed };
+            let Some(credential) = creds.get(username) else { return SaslOutcome::Failed };
+            let nonce = crate::scram::fresh_nonce();
+            match ScramServer::client_first(credential, payload, &nonce) {
+                Ok((session, server_first)) => SaslOutcome::Continue(server_first, session),
+                Err(_) => SaslOutcome::Failed,
+            }
+        }
+        Some(session) => match session.client_final(payload) {
+            Ok((username, server_final)) => SaslOutcome::Done(username).with_signature(server_final),
+            Err(_) => SaslOutcome::Failed,
+        },
+    }
+}
+
+impl SaslOutcome {
+    /// `Done` still owes the client the server-final (`v=...`) payload.
+    fn with_signature(self, signature: Vec<u8>) -> SaslOutcome {
+        match self {
+            SaslOutcome::Done(user) => SaslOutcome::Signed(user, signature),
+            other => other,
+        }
+    }
+}
+
+fn sasl_plain_ok(users: &[(String, String)], auth_bytes: &[u8]) -> Option<String> {
     let mut parts = auth_bytes.splitn(3, |byte| *byte == 0);
     let _authzid = parts.next();
     let (Some(user), Some(pass)) = (parts.next(), parts.next()) else {
-        return false;
+        return None;
     };
     let pass = pass.strip_suffix(b"\0").unwrap_or(pass);
-    let mut ok = false;
+    let mut matched: Option<String> = None;
     for (name, secret) in users {
-        ok |= ct_eq(name.as_bytes(), user) & ct_eq(secret.as_bytes(), pass);
+        if ct_eq(name.as_bytes(), user) & ct_eq(secret.as_bytes(), pass) {
+            matched = Some(name.clone());
+        }
     }
-    ok
+    matched
 }
 
 fn version_ok(api: i16, version: i16) -> bool {

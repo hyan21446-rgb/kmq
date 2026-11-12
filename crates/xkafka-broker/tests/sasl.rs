@@ -128,3 +128,54 @@ async fn sasl_enabled_quorum_still_replicates() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// SCRAM-SHA-256 end to end: the credential file gates the broker, the
+/// two-exchange login succeeds, the full API unlocks, and a wrong
+/// password fails cleanly inside SASL_AUTHENTICATE.
+#[tokio::test]
+async fn scram_sha256_login_end_to_end() {
+    let dir = scratch("scram-e2e");
+    // Build the credential file the way --make-scram would.
+    let credential = xkafka_broker::scram_credential(b"pencil", b"unit-salt", 4096);
+    let cred_path = dir.join("scram-creds");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &cred_path,
+        format!(
+            "alice:{}:{}:{}:{}\n",
+            credential.iterations,
+            xkafka_broker::scram_base64(&credential.salt),
+            xkafka_broker::scram_base64(&credential.stored_key),
+            xkafka_broker::scram_base64(&credential.server_key)
+        ),
+    )
+    .unwrap();
+    let mut cfg = BrokerConfig::new(1, &dir);
+    cfg.sasl_scram_file = Some(cred_path);
+    let broker = Broker::start(cfg).await.expect("start");
+    let addr = format!("127.0.0.1:{}", broker.port());
+
+    // Unauthenticated traffic stays gated.
+    let mut anon = Client::connect(&addr).await.expect("connect");
+    assert!(anon.produce("orders", 0, &[b"x"], 1).await.is_err());
+
+    // Wrong password fails inside the second exchange.
+    let mut wrong = Client::connect(&addr).await.expect("connect");
+    assert!(wrong.sasl_scram("alice", "penril").await.is_err());
+
+    // Unknown user fails at the first exchange.
+    let mut intruder = Client::connect(&addr).await.expect("connect");
+    assert!(intruder.sasl_scram("mallory", "pencil").await.is_err());
+
+    // Correct credentials unlock the surface.
+    let mut client = Client::connect(&addr).await.expect("connect");
+    client.sasl_scram("alice", "pencil").await.expect("scram login");
+    client.api_versions().await.expect("versions");
+    client.create_topic("orders", 1, 1).await.expect("create");
+    assert_eq!(client.produce("orders", 0, &[b"a", b"b"], 1).await.expect("produce"), 0);
+    let fetched = client.fetch("orders", 0, 0, READ_UNCOMMITTED).await.expect("fetch");
+    assert_eq!(record_values(&fetched), [b"a".to_vec(), b"b".to_vec()]);
+
+    broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
