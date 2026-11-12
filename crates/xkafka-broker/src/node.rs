@@ -58,10 +58,8 @@ use xkafka_protocol::{
     ISOLATION_READ_COMMITTED, LATEST_TIMESTAMP, NOT_COORDINATOR, NOT_ENOUGH_REPLICAS,
     NOT_LEADER_OR_FOLLOWER, OFFSET_OUT_OF_RANGE, REQUEST_TIMED_OUT, TOPIC_ALREADY_EXISTS,
     UNKNOWN_TOPIC_OR_PARTITION,
-    ALTER_REASSIGN_PARTITIONS, AlterReassignPartitionsRequest, AlterReassignPartitionsResponse,
-    AlterReassignResult, AlterReassignTopic, AlterReassignPartition,
-    encode_alter_reassign_partitions_request, encode_alter_reassign_partitions_response,
-    decode_alter_reassign_partitions_request, decode_alter_reassign_partitions_response,
+    AlterReassignPartitionsRequest, AlterReassignPartitionsResponse,
+    AlterReassignResult, encode_alter_reassign_partitions_response,
 };
 use xkafka_raft::{Config, Envelope, HardState, Raft, Ready};
 use xkafka_storage::LogManager;
