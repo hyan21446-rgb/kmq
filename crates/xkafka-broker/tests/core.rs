@@ -1350,6 +1350,7 @@ async fn metrics_port_serves_prometheus_gauges() {
         ("/readyz", "200 OK", "ready"),
         // Dashboard: server-rendered HTML carries the topic and probes note.
         ("/", "200 OK", "read-only view"),
+        ("/?refresh=5", "200 OK", "read-only view"),
     ] {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await.unwrap();
@@ -1362,6 +1363,9 @@ async fn metrics_port_serves_prometheus_gauges() {
         if path == "/" {
             assert!(response.contains("Content-Type: text/html"), "{response:.200}");
             assert!(response.contains("orders"), "topic table on the page: {response:.400}");
+            assert!(!response.contains("http-equiv=\"refresh\""), "no reload by default");
+        } else if path == "/?refresh=5" {
+            assert!(response.contains("http-equiv=\"refresh\" content=\"5\""), "{response:.300}");
         } else {
             assert!(response.ends_with(&format!("{want_body}\n")), "{path}: {response}");
         }

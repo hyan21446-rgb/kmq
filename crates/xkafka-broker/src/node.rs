@@ -435,7 +435,7 @@ impl Node {
     /// no external assets (this tree stays fully offline), auto-refresh
     /// via meta tag. Mutations stay on the CLI — the page never holds
     /// write power.
-    pub(crate) fn dashboard_html(&mut self) -> String {
+    pub(crate) fn dashboard_html(&mut self, refresh_secs: Option<u64>) -> String {
         let role = match self.raft.role() {
             xkafka_raft::Role::Leader => "leader",
             xkafka_raft::Role::Follower => "follower",
@@ -457,8 +457,14 @@ impl Node {
             .count();
         let mut html = String::new();
         html.push_str("<!DOCTYPE html>\n<html><head>\n<meta charset=\"utf-8\">\n");
-        // auto-refresh every 5s: a landing page, not a live stream.
-        html.push_str("<meta http-equiv=\"refresh\" content=\"5\"><!-- auto-refresh -->\n");
+        // Auto-refresh is opt-in (?refresh=N): a full-page reload races
+        // the injected scripts of embedded previews (IDE webviews die on
+        // it), and plain browsers can open /?refresh=5 for a live view.
+        if let Some(secs) = refresh_secs {
+            html.push_str(&format!(
+                "<meta http-equiv=\"refresh\" content=\"{secs}\">\n"
+            ));
+        }
         html.push_str("<title>xkafka broker ");
         html.push_str(&self.id.to_string());
         html.push_str("</title>\n<style>\n");
@@ -541,7 +547,7 @@ impl Node {
                 ));
             }
         }
-        html.push_str("</table>\n<p><small>read-only view — mutations go through xkafka-admin; probes: /metrics /healthz /readyz</small></p>\n</body></html>\n");
+        html.push_str("</table>\n<p><small>read-only view — mutations go through xkafka-admin; probes: /metrics /healthz /readyz; <a href=\"/?refresh=5\">auto-refresh 5s</a></small></p>\n</body></html>\n");
         html
     }
 
@@ -5841,10 +5847,16 @@ mod tests {
         });
         let mut node = Node::open(&BrokerConfig::new(1, std::env::temp_dir().join("xk-dash-unit")), 0).unwrap();
         node.image = image;
-        let html = node.dashboard_html();
+        // Default: no auto-refresh (embedded previews crash when a page
+        // reload races their injected scripts) — only an opt-in link.
+        let html = node.dashboard_html(None);
         assert!(html.starts_with("<!DOCTYPE html>"), "{html:.120}");
         assert!(html.contains("<title>xkafka"), "{html:.200}");
-        assert!(html.contains("auto-refresh"), "meta refresh present");
+        assert!(!html.contains("http-equiv=\"refresh\""), "no reload by default: {html:.200}");
+        assert!(html.contains("href=\"/?refresh=5\""), "opt-in link offered: {html:.300}");
+        // Opt-in: the meta tag returns with the requested cadence.
+        let html = node.dashboard_html(Some(5));
+        assert!(html.contains("http-equiv=\"refresh\" content=\"5\""), "{html:.200}");
         assert!(html.contains("orders"), "{html:.400}");
         assert!(html.contains("LEADERLESS"), "leaderless partition is flagged: {html:.400}");
         assert!(html.contains("UNDER-REPLICATED"), "shrunk ISR is flagged");

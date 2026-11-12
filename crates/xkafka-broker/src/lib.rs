@@ -333,10 +333,22 @@ impl Broker {
                         let (status, body, content_type) = if first_line.starts_with("GET /metrics") {
                             let text = node.lock().await.metrics_text();
                             ("200 OK", text, "text/plain; version=0.0.4")
-                        } else if first_line.starts_with("GET / HTTP") || first_line == "GET /" {
+                        } else if first_line.starts_with("GET /?refresh=")
+                            || first_line.starts_with("GET / HTTP")
+                            || first_line == "GET /"
+                        {
                             // The operator dashboard: server-rendered,
                             // read-only, same binding as metrics.
-                            let html = node.lock().await.dashboard_html();
+                            // Auto-refresh is opt-in via ?refresh=N
+                            // (clamped 1..=3600): full-page reloads race
+                            // injected scripts in embedded previews.
+                            let refresh = first_line
+                                .split("refresh=")
+                                .nth(1)
+                                .and_then(|rest| rest.split_whitespace().next())
+                                .and_then(|n| n.parse::<u64>().ok())
+                                .map(|n| n.clamp(1, 3600));
+                            let html = node.lock().await.dashboard_html(refresh);
                             ("200 OK", html, "text/html; charset=utf-8")
                         } else if first_line.starts_with("GET /healthz") {
                             ("200 OK", "ok\n".to_string(), "text/plain")
