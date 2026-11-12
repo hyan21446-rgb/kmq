@@ -1321,6 +1321,13 @@ impl LogManager {
         Ok(())
     }
 
+    /// Every partition this manager currently holds a handle for — the
+    /// caller diffs this against its hosted set to find reassignment
+    /// departures.
+    pub fn keys(&self) -> Vec<(String, i32)> {
+        self.logs.keys().cloned().collect()
+    }
+
     /// Drop one partition's local copy (reassignment moved it away). Same
     /// durability shape as `remove`: the SharedLog handle is dropped, the
     /// directory goes, and the parent dir is fsync'd so a crash right after

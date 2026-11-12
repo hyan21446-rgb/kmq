@@ -36,6 +36,7 @@ use xkafka_protocol::{
     decode_describe_groups_request,
     DELETE_RECORDS, V_DELETE_RECORDS, DESCRIBE_CLUSTER, V_DESCRIBE_CLUSTER,
     decode_describe_cluster_request,
+    decode_alter_reassign_partitions_request, ALTER_REASSIGN_PARTITIONS, V_ALTER_REASSIGN_PARTITIONS,
     decode_request_header, decode_sync_group_request, decode_txn_offset_commit_request,
     decode_produce_response, encode_api_versions_response, encode_fetch_request, encode_produce_request,
     encode_raft_message, encode_raft_response, encode_isr_report, encode_isr_report_response,
@@ -1113,6 +1114,12 @@ fn dispatch_running(node: &mut Node, api: i16, version: i16, body: &[u8]) -> Act
         DESCRIBE_CLUSTER if version == V_DESCRIBE_CLUSTER => {
             match decode_describe_cluster_request(version, body) {
                 Ok(_) => Action::Respond(node.describe_cluster()),
+                Err(_) => Action::Close,
+            }
+        }
+        ALTER_REASSIGN_PARTITIONS if version == V_ALTER_REASSIGN_PARTITIONS => {
+            match decode_alter_reassign_partitions_request(version, body) {
+                Ok(req) => Action::Respond(node.reassign_partitions(&req)),
                 Err(_) => Action::Close,
             }
         }

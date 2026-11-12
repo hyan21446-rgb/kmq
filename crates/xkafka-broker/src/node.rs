@@ -53,10 +53,15 @@ use xkafka_protocol::{
     ProduceResponse, ProduceResponsePartition, ProduceResponseTopic, RaftEntry, RaftMessage,
     RaftResponse, Record, RecordBatch, SimpleErrorResponse, SyncGroupRequest, SyncGroupResponse,
     TxnOffsetCommitRequest, TxnPartitionResult, TxnTopicResult, COORDINATOR_NOT_AVAILABLE,
-    EARLIEST_TIMESTAMP, INVALID_CONFIG, INVALID_PARTITIONS, INVALID_REPLICATION_FACTOR,
+    EARLIEST_TIMESTAMP, INVALID_CONFIG, INVALID_PARTITIONS, INVALID_REPLICA_ASSIGNMENT,
+    INVALID_REPLICATION_FACTOR,
     ISOLATION_READ_COMMITTED, LATEST_TIMESTAMP, NOT_COORDINATOR, NOT_ENOUGH_REPLICAS,
     NOT_LEADER_OR_FOLLOWER, OFFSET_OUT_OF_RANGE, REQUEST_TIMED_OUT, TOPIC_ALREADY_EXISTS,
     UNKNOWN_TOPIC_OR_PARTITION,
+    ALTER_REASSIGN_PARTITIONS, AlterReassignPartitionsRequest, AlterReassignPartitionsResponse,
+    AlterReassignResult, AlterReassignTopic, AlterReassignPartition,
+    encode_alter_reassign_partitions_request, encode_alter_reassign_partitions_response,
+    decode_alter_reassign_partitions_request, decode_alter_reassign_partitions_response,
 };
 use xkafka_raft::{Config, Envelope, HardState, Raft, Ready};
 use xkafka_storage::LogManager;
@@ -907,6 +912,65 @@ impl Node {
             results.push(DeleteTopicsResult { name: name.clone(), error_code: error });
         }
         encode_delete_topics_response(&results)
+    }
+
+    /// AlterReassignPartitions v0 (xkafka subset). Validation order per
+    /// partition: unknown topic/partition; malformed target (empty or
+    /// duplicate ids, ids that never registered); a target that would
+    /// depose the leader with no in-sync survivor (that move goes in two
+    /// steps: add, wait for ISR, remove). A valid record goes through Raft
+    /// — every broker swaps replicas, the newcomer starts draining, and
+    /// departed replicas drop their local copies on apply.
+    pub(crate) fn reassign_partitions(&mut self, req: &AlterReassignPartitionsRequest) -> Vec<u8> {
+        let mut results = Vec::new();
+        for topic in &req.topics {
+            for partition in &topic.partitions {
+                let error_code = self.reassign_one(&topic.name, partition.index, &partition.replicas);
+                results.push(AlterReassignResult {
+                    name: topic.name.clone(),
+                    index: partition.index,
+                    error_code,
+                });
+            }
+        }
+        encode_alter_reassign_partitions_response(
+            0,
+            &AlterReassignPartitionsResponse { throttle_ms: 0, results },
+        )
+        .expect("alter reassign v0 encode")
+    }
+
+    fn reassign_one(&mut self, topic: &str, partition: i32, replicas: &[i32]) -> i16 {
+        let Some(spec) = self
+            .image
+            .topic_by_name(topic)
+            .and_then(|image| image.partitions.get(&partition))
+        else {
+            return UNKNOWN_TOPIC_OR_PARTITION;
+        };
+        if replicas.is_empty()
+            || replicas.iter().collect::<std::collections::BTreeSet<_>>().len() != replicas.len()
+        {
+            return INVALID_REPLICA_ASSIGNMENT;
+        }
+        if replicas.iter().any(|id| !self.image.brokers.contains_key(id)) {
+            return INVALID_REPLICA_ASSIGNMENT;
+        }
+        let survivor_available = replicas.contains(&spec.leader)
+            || spec.isr.iter().any(|id| replicas.contains(id));
+        if !survivor_available {
+            return INVALID_REPLICA_ASSIGNMENT;
+        }
+        let record = MetadataRecord::ReassignPartition {
+            topic: topic.to_string(),
+            partition,
+            replicas: replicas.to_vec(),
+        };
+        if self.propose(&record).is_err() {
+            NOT_LEADER_OR_FOLLOWER
+        } else {
+            NONE
+        }
     }
 
     /// DescribeCluster v0: the bootstrap view real clients expect — the
@@ -2603,6 +2667,7 @@ impl Node {
     fn apply_committed(&mut self, committed: &[(i64, RaftEntry)]) {
         let mut created = Vec::new();
         let mut removed = Vec::new();
+        let mut reassigned = false;
         for (_, entry) in committed {
             if entry.data.is_empty() {
                 continue;
@@ -2621,7 +2686,37 @@ impl Node {
                     removed.push(topic.name.clone());
                 }
             }
+            let moved = matches!(record, MetadataRecord::ReassignPartition { .. });
             self.image.apply(&record);
+            if moved {
+                reassigned = true;
+            }
+        }
+        if reassigned {
+            // Partitions moved off this broker must not leave local copies:
+            // a reopened directory would resurrect stale data if the topic
+            // or replica ever came back here.
+            let hosting: std::collections::BTreeSet<(String, i32)> = self
+                .image
+                .topics
+                .values()
+                .flat_map(|topic| {
+                    topic
+                        .partitions
+                        .iter()
+                        .filter(|(_, spec)| spec.replicas.contains(&self.id))
+                        .map(|(index, _)| (topic.name.clone(), *index))
+                })
+                .collect();
+            for (topic, partition) in self.logs.keys() {
+                if !hosting.contains(&(topic.clone(), partition)) {
+                    if let Err(error) = self.logs.remove_partition(&topic, partition) {
+                        eprintln!(
+                            "xkafka-broker failed to drop reassigned-away log {topic}-{partition}: {error}"
+                        );
+                    }
+                }
+            }
         }
         // A deleted topic's directories must not survive: LogManager reopens every
         // partition directory at startup, so leftovers would resurrect the data or
@@ -3776,6 +3871,8 @@ mod tests {
         decode_create_topics_response, decode_fetch_response, decode_init_producer_id_response,
         decode_produce_response, decode_simple_error, decode_txn_offset_commit_response, CreatableTopic,
         FetchPartition, FetchTopic, OffsetCommitPartition, OffsetCommitTopic, ProducePartition, ProduceTopic,
+        AlterReassignPartitionsRequest, AlterReassignTopic, AlterReassignPartition,
+        decode_alter_reassign_partitions_response,
     };
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -4286,6 +4383,121 @@ mod tests {
         assert_eq!(leo(&mut node, p_second), 1, "the other partition received the other commit");
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn reassign_swaps_replicas_and_drops_the_departed_local_copy() {
+        let dir = scratch("reassign-node");
+        let mut node = open_node(&dir);
+        node.propose(&MetadataRecord::RegisterBroker {
+            id: 2,
+            host: "127.0.0.1".into(),
+            port: 9092,
+            rack: None,
+        })
+        .unwrap();
+        create_topic(&mut node, "orders", 1);
+        produce_acks(&mut node, "orders", 0, 1, encode_batch(&RecordBatch::new(vec![Record {
+            timestamp_delta: 0,
+            offset_delta: 0,
+            key: None,
+            value: Some(b"seed".to_vec()),
+            headers: Vec::new(),
+        }])).unwrap());
+
+        // Step one: add broker 2. The controller accepts, the newcomer is not
+        // yet in-sync, broker 1 keeps the leadership.
+        let body = node.reassign_partitions(&AlterReassignPartitionsRequest {
+            timeout_ms: 1_000,
+            topics: vec![AlterReassignTopic {
+                name: "orders".into(),
+                partitions: vec![AlterReassignPartition { index: 0, replicas: vec![1, 2] }],
+            }],
+        });
+        let decoded = decode_alter_reassign_partitions_response(0, &body).unwrap();
+        assert_eq!(decoded.results[0].error_code, NONE);
+        let spec = &node.image.topic_by_name("orders").unwrap().partitions[&0];
+        assert_eq!(spec.replicas, vec![1, 2]);
+        assert_eq!(spec.leader, 1);
+        assert_eq!(spec.isr, vec![1]);
+
+        // Broker 2 catches up (the ISR report path would do this).
+        node.propose(&MetadataRecord::UpdatePartition {
+            topic: "orders".into(),
+            partition: 0,
+            leader: 1,
+            leader_epoch: 0,
+            isr: vec![1, 2],
+        })
+        .unwrap();
+
+        // Step two: broker 1 is decommissioned. Broker 2, now in-sync, takes
+        // over with a bumped epoch, and broker 1's local copy is gone.
+        let body = node.reassign_partitions(&AlterReassignPartitionsRequest {
+            timeout_ms: 1_000,
+            topics: vec![AlterReassignTopic {
+                name: "orders".into(),
+                partitions: vec![AlterReassignPartition { index: 0, replicas: vec![2] }],
+            }],
+        });
+        let decoded = decode_alter_reassign_partitions_response(0, &body).unwrap();
+        assert_eq!(decoded.results[0].error_code, NONE);
+        let spec = &node.image.topic_by_name("orders").unwrap().partitions[&0];
+        assert_eq!(spec.replicas, vec![2]);
+        assert_eq!(spec.leader, 2);
+        assert_eq!(spec.leader_epoch, 1);
+        assert!(
+            node.logs.get("orders", 0).is_none(),
+            "the departed replica's local log must be removed"
+        );
+        assert!(
+            !dir.join("data").join("orders-0").exists() && !dir.join("orders-0").exists(),
+            "the departed replica's partition directory must be removed"
+        );
+    }
+
+    #[test]
+    fn reassign_refuses_cold_promotion_and_unknown_targets() {
+        let dir = scratch("reassign-refuse");
+        let mut node = open_node(&dir);
+        create_topic(&mut node, "orders", 1);
+
+        // [1] -> [2] in one step hands leadership to an empty log.
+        let body = node.reassign_partitions(&AlterReassignPartitionsRequest {
+            timeout_ms: 1_000,
+            topics: vec![AlterReassignTopic {
+                name: "orders".into(),
+                partitions: vec![AlterReassignPartition { index: 0, replicas: vec![2] }],
+            }],
+        });
+        let decoded = decode_alter_reassign_partitions_response(0, &body).unwrap();
+        assert_eq!(decoded.results[0].error_code, INVALID_REPLICA_ASSIGNMENT);
+        assert_eq!(node.image.topic_by_name("orders").unwrap().partitions[&0].replicas, vec![1]);
+
+        // Unknown topic.
+        let body = node.reassign_partitions(&AlterReassignPartitionsRequest {
+            timeout_ms: 1_000,
+            topics: vec![AlterReassignTopic {
+                name: "ghost".into(),
+                partitions: vec![AlterReassignPartition { index: 0, replicas: vec![1] }],
+            }],
+        });
+        let decoded = decode_alter_reassign_partitions_response(0, &body).unwrap();
+        assert_eq!(decoded.results[0].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+
+        // Empty and duplicate replica lists are malformed.
+        for replicas in [Vec::new(), vec![1, 1]] {
+            let body = node.reassign_partitions(&AlterReassignPartitionsRequest {
+                timeout_ms: 1_000,
+                topics: vec![AlterReassignTopic {
+                    name: "orders".into(),
+                    partitions: vec![AlterReassignPartition { index: 0, replicas }],
+                }],
+            });
+            let decoded = decode_alter_reassign_partitions_response(0, &body).unwrap();
+            assert_eq!(decoded.results[0].error_code, INVALID_REPLICA_ASSIGNMENT);
+        }
     }
 
     fn create_topic(node: &mut Node, name: &str, partitions: i32) {
