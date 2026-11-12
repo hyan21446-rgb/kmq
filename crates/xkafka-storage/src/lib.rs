@@ -1320,6 +1320,23 @@ impl LogManager {
         }
         Ok(())
     }
+
+    /// Drop one partition's local copy (reassignment moved it away). Same
+    /// durability shape as `remove`: the SharedLog handle is dropped, the
+    /// directory goes, and the parent dir is fsync'd so a crash right after
+    /// cannot resurrect the deleted files. Absent partitions are a no-op —
+    /// Raft replay after a restart re-derives the same removal.
+    pub fn remove_partition(&mut self, topic: &str, partition: i32) -> Result<()> {
+        let key = (topic.to_string(), partition);
+        if self.logs.remove(&key).is_some() {
+            let dir = self.root.join(format!("{topic}-{partition}"));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)?;
+            }
+            std::fs::File::open(&self.root)?.sync_all()?;
+        }
+        Ok(())
+    }
 }
 
 fn split_partition_dir(name: &str) -> Option<(String, i32)> {
@@ -2184,5 +2201,31 @@ mod tests {
 
         drop(log);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_partition_deletes_only_that_partition() {
+        let dir = std::env::temp_dir().join(format!("xkafka-rm-part-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut manager = LogManager::open(&dir, 1 << 20).unwrap();
+        for partition in [0i32, 1] {
+            let log = manager.get_or_create("orders", partition).unwrap();
+            let shared = log.clone();
+            drop(log);
+            shared.with_log(|log| {
+                log.append(&batch(b"payload"), 0)?;
+                log.sync()
+            })
+            .unwrap();
+        }
+        manager.remove_partition("orders", 0).unwrap();
+        assert!(!dir.join("orders-0").exists(), "the reassigned-away partition directory must go");
+        assert!(dir.join("orders-1").exists(), "the staying partition must survive");
+        assert!(manager.get("orders", 0).is_none());
+        assert!(manager.get("orders", 1).is_some());
+        // Removing an absent partition is a no-op (replay after a restart).
+        manager.remove_partition("orders", 0).unwrap();
+        manager.remove_partition("gone", 7).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
