@@ -34,6 +34,9 @@ use xkafka_protocol::{
     encode_alter_configs_request, encode_create_partitions_request,
     encode_txn_offset_commit_request, frame, Assignment, AlterConfigsRequest, ApiVersionsRequest,
     CreatePartitionsRequest, CreateTopicsRequest,
+    encode_alter_reassign_partitions_request, decode_alter_reassign_partitions_response,
+    AlterReassignPartitionsRequest, AlterReassignTopic, AlterReassignPartition,
+    ALTER_REASSIGN_PARTITIONS, V_ALTER_REASSIGN_PARTITIONS,
     CreatableTopic, EndTxnRequest, FetchPartition, FetchRequest, FetchTopic, FindCoordinatorRequest,
     HeartbeatRequest, InitProducerIdRequest, JoinGroupRequest, JoinProtocol, ListOffsetsPartition,
     ListOffsetsRequest, ListOffsetsTopic, MetadataRequest, MetadataRequestTopic, OffsetCommitPartition,
@@ -265,6 +268,45 @@ impl Client {
         let topic = resp.topics.first().ok_or_else(|| err("empty create response"))?;
         if topic.error_code != NONE {
             return Err(err(format!("create {} failed: {}", topic.name, topic.error_code)));
+        }
+        Ok(())
+    }
+
+    /// Move a partition's replica set (AlterReassignPartitions v0). Address
+    /// the controller: a non-controller broker answers NOT_LEADER. Two-step
+    /// shapes (add, wait for ISR, remove) are the caller's job — a single
+    /// call that would promote a cold replica fails at the controller.
+    pub async fn alter_reassign_partitions(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        replicas: &[i32],
+    ) -> Result<()> {
+        let body = encode_alter_reassign_partitions_request(
+            0,
+            &AlterReassignPartitionsRequest {
+                timeout_ms: 5_000,
+                topics: vec![AlterReassignTopic {
+                    name: topic.into(),
+                    partitions: vec![AlterReassignPartition {
+                        index: partition,
+                        replicas: replicas.to_vec(),
+                    }],
+                }],
+            },
+        )
+        .map_err(|e| err(e.to_string()))?;
+        let raw = self
+            .call(ALTER_REASSIGN_PARTITIONS, V_ALTER_REASSIGN_PARTITIONS, &body)
+            .await?;
+        let resp = decode_alter_reassign_partitions_response(0, &raw)
+            .map_err(|e| err(e.to_string()))?;
+        let result = resp.results.first().ok_or_else(|| err("empty reassign response"))?;
+        if result.error_code != NONE {
+            return Err(err(format!(
+                "reassign {}/{} failed: {}",
+                result.name, result.index, result.error_code
+            )));
         }
         Ok(())
     }
