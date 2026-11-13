@@ -6,7 +6,7 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons'
 import {
-  Layout, Menu, Card, Table, Tag, Statistic, Row, Col, Space,
+  Layout, Menu, Card, Table, Tag, Statistic, Row, Col, Flex,
   Button, Typography, Popconfirm, message, Tooltip,
 } from 'antd'
 import './index.css'
@@ -66,7 +66,7 @@ function usePoll(fn, ms, deps) {
 function Overview() {
   const { data, err, loading, refresh } = usePoll(() => api('/overview'), 5000, [])
   return (
-    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+    <Flex vertical gap={16}>
       <Row gutter={[16, 16]}>
         {[
           ['Brokers up', data?.brokersUp ?? '-', data?.brokersUp === 0 ? 'red' : 'green'],
@@ -86,7 +86,7 @@ function Overview() {
       </Row>
       {err && <Card size="small"><Text type="danger">{err}</Text></Card>}
       <Text type="secondary">auto-refresh 5s · <a onClick={refresh}><ReloadOutlined /> refresh</a></Text>
-    </Space>
+    </Flex>
   )
 }
 
@@ -102,11 +102,11 @@ function Cluster() {
     },
   ]
   return (
-    <Space orientation="vertical" style={{ width: '100%' }}>
+    <Flex vertical gap={16}>
       <Title level={5}>Controller: {data?.controller ?? (err || '…')}</Title>
       <Table scroll={{ x: 'max-content' }} rowKey="id" size="small" loading={!data && !err} columns={columns}
         dataSource={data?.brokers || []} pagination={false} />
-    </Space>
+    </Flex>
   )
 }
 
@@ -123,7 +123,7 @@ function Topics() {
   const columns = [
     {
       title: 'Topic', dataIndex: 'name', key: 'n', render: (n, r) => (
-        <Space>{n}{r.internal && <Tag color="purple">internal</Tag>}</Space>
+        <Flex wrap gap={8}>{n}{r.internal && <Tag color="purple">internal</Tag>}</Flex>
       ),
     },
     { title: 'Partitions', key: 'p', render: (_, r) => r.partitions.length },
@@ -153,12 +153,12 @@ function Topics() {
       dataSource={rec.partitions} />
   )
   return (
-    <Space orientation="vertical" style={{ width: '100%' }}>
+    <Flex vertical gap={16}>
       {ctx}
       {err && <Text type="danger">{err}</Text>}
       <Table scroll={{ x: 'max-content' }} rowKey="name" size="small" loading={!data && !err} columns={columns}
         dataSource={data || []} pagination={false} expandable={{ expandedRowRender: expanded }} />
-    </Space>
+    </Flex>
   )
 }
 
@@ -179,7 +179,7 @@ function Groups() {
     },
   ]
   return (
-    <Space orientation="vertical" style={{ width: '100%' }}>
+    <Flex vertical gap={16}>
       {err && <Text type="danger">{err}</Text>}
       <Table scroll={{ x: 'max-content' }} rowKey="group" size="small" loading={!data && !err} columns={columns}
         dataSource={data || []} pagination={false} />
@@ -210,7 +210,7 @@ function Groups() {
             ]} />
         </Card>
       )}
-    </Space>
+    </Flex>
   )
 }
 
