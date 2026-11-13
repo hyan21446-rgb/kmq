@@ -1,16 +1,40 @@
-import { StrictMode, useEffect, useState, useCallback } from 'react'
+import '@ant-design/v5-patch-for-react-19'
+import { Component, StrictMode, useEffect, useState, useCallback } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   ApiOutlined, AlertOutlined, DatabaseOutlined, TeamOutlined, FileSearchOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
 import {
-  ConfigProvider, Layout, Menu, Card, Table, Tag, Statistic, Row, Col, Space,
+  Layout, Menu, Card, Table, Tag, Statistic, Row, Col, Space,
   Button, Typography, Popconfirm, message, Tooltip,
 } from 'antd'
 import './index.css'
 
-const { Header, Sider, Content } = Layout
+const { Header, Sider, Content, Footer } = Layout
+
+class ErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <Card size="small" style={{ margin: 24 }}>
+          <Title level={5}>Something broke while rendering</Title>
+          <pre style={{ whiteSpace: 'pre-wrap' }}>{String(this.state.error?.stack || this.state.error)}</pre>
+        </Card>
+      )
+    }
+    return this.props.children
+  }
+}
 const { Title, Text } = Typography
 
 const api = (path, opts) => fetch(`/api${path}`, {
@@ -217,29 +241,39 @@ const items = [
 function App() {
   const [page, setPage] = useState('overview')
   return (
-    <ConfigProvider theme={{ token: { borderRadius: 4 } }}>
-      <Layout style={{ minHeight: '100vh' }}>
-        <Header style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <Title level={4} style={{ color: '#fff', margin: 0 }}>xkafka console</Title>
-          <Text style={{ color: 'rgba(255,255,255,.55)' }}>cluster ops · demo @ 127.0.0.1:9092</Text>
-        </Header>
-        <Layout>
-          <Sider theme="light" width={160}>
-            <Menu mode="inline" selectedKeys={[page]} items={items} onClick={(e) => setPage(e.key)} />
-          </Sider>
-          <Content style={{ padding: 20, background: '#f5f5f5' }}>
-            {page === 'overview' && <Overview />}
-            {page === 'cluster' && <Cluster />}
-            {page === 'topics' && <Topics />}
-            {page === 'groups' && <Groups />}
-            {page === 'audit' && <Audit />}
+    <Layout style={{ minHeight: '100vh' }}>
+      <Header style={{ display: 'flex', alignItems: 'center' }}>
+        <div style={{ color: '#fff', fontSize: 18, fontWeight: 600, whiteSpace: 'nowrap' }}>
+          Kafka Console
+        </div>
+        <Text style={{ color: 'rgba(255,255,255,.45)', marginLeft: 16 }}>
+          xkafka demo · 127.0.0.1:9092
+        </Text>
+      </Header>
+      <Layout>
+        <Sider width={180}>
+          <Menu mode="inline" selectedKeys={[page]} items={items}
+            onClick={(e) => setPage(e.key)} style={{ height: '100%', borderRight: 0 }} />
+        </Sider>
+        <Layout style={{ padding: '16px 24px 24px' }}>
+          <Content style={{ minHeight: 280 }}>
+            <Card>
+              {page === 'overview' && <Overview />}
+              {page === 'cluster' && <Cluster />}
+              {page === 'topics' && <Topics />}
+              {page === 'groups' && <Groups />}
+              {page === 'audit' && <Audit />}
+            </Card>
           </Content>
         </Layout>
       </Layout>
-    </ConfigProvider>
+      <Footer style={{ textAlign: 'center' }}>xkafka console ©2026</Footer>
+    </Layout>
   )
 }
 
 createRoot(document.getElementById('root')).render(
-  <StrictMode><App /></StrictMode>,
+  <StrictMode>
+    <ErrorBoundary><App /></ErrorBoundary>
+  </StrictMode>,
 )

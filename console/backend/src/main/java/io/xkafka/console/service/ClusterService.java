@@ -55,37 +55,22 @@ public class ClusterService {
     }
 
     public ClusterView cluster() throws Exception {
-        // Deliberately NOT AdminClient.describeCluster(): kafka-clients 3.9's
-        // describeCluster stalls against xkafka ("waiting for a node
-        // assignment" — no wire call ever leaves the client; see the console
-        // README known-gaps). Every node this view needs (id, host, port)
-        // is already in describeTopics' partition replicas, so we aggregate
-        // from there instead.
-        Set<String> names = admin.listTopics().names().get();
-        Map<Integer, Node> nodes = new TreeMap<>();
-        if (!names.isEmpty()) {
-            for (TopicDescription td : admin.describeTopics(names)
-                    .allTopicNames().get().values()) {
-                for (TopicPartitionInfo p : td.partitions()) {
-                    if (p.leader() != null) {
-                        nodes.put(p.leader().id(), p.leader());
-                    }
-                    for (Node r : p.replicas()) {
-                        nodes.put(r.id(), r);
-                    }
-                }
-            }
-        }
+        // Back on the native path: the broker now implements DescribeCluster
+        // v0-v4 to spec, so the admin client's controller/node answer is
+        // authoritative again (the describeTopics-aggregation detour this
+        // method used to carry is retired).
+        DescribeClusterResult d = admin.describeCluster(new DescribeClusterOptions());
+        Node controller = d.controller().get();
+        Collection<Node> nodes = d.nodes().get();
         List<BrokerRow> rows = new ArrayList<>();
-        for (Node n : nodes.values()) {
-            rows.add(new BrokerRow(n.id(), n.host(), n.port(), false,
+        for (Node n : nodes) {
+            rows.add(new BrokerRow(n.id(), n.host(), n.port(),
+                    controller != null && n.id() == controller.id(),
                     probe(n.host(), n.port())));
         }
-        // The quorum leader is not exposed over these APIs; every node
-        // answers metadata in this build, so the lowest alive id stands in
-        // as the controller hint for the UI.
-        String controllerHost = rows.isEmpty() ? "none"
-                : rows.get(0).id() + " (" + rows.get(0).host() + ")";
+        rows.sort(java.util.Comparator.comparingInt(BrokerRow::id));
+        String controllerHost = controller == null || controller.id() < 0
+                ? "none" : controller.id() + " (" + controller.host() + ")";
         return new ClusterView(controllerHost, rows);
     }
 
