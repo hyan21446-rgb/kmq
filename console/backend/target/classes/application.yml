@@ -1,0 +1,13 @@
+server:
+  port: 8080
+
+spring:
+  jackson:
+    default-property-inclusion: non_null
+
+xkafka:
+  # The console speaks the Kafka wire protocol through the official
+  # client; xkafka's interop tests guarantee compatibility.
+  bootstrap: ${XKAFKA_BOOTSTRAP:127.0.0.1:9092}
+
+xkafka-no-telemetry: true
