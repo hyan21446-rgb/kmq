@@ -3,3 +3,4 @@
 .DS_Store
 data/
 /kafka
+console/backend/target/
