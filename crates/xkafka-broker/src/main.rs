@@ -31,6 +31,20 @@ async fn main() {
             "--tick-ms" => {
                 config.tick_ms = need(&mut args, "--tick-ms").parse().expect("milliseconds")
             }
+            "--persistence" => {
+                config.persistence_mode = match need(&mut args, "--persistence").as_str() {
+                    "durable" => xkafka_storage::PersistenceMode::Durable,
+                    "mapped" => xkafka_storage::PersistenceMode::Mapped,
+                    other => panic!("unknown persistence mode {other} (durable|mapped)"),
+                };
+            }
+            "--msync-interval-ms" => {
+                config.msync_interval_ms =
+                    need(&mut args, "--msync-interval-ms").parse().expect("ms")
+            }
+            "--low-latency" => {
+                config.low_latency = true;
+            }
             "--metrics-port" => {
                 config.metrics_port =
                     Some(need(&mut args, "--metrics-port").parse().expect("port"))
@@ -91,7 +105,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --isr-timeout-ticks N --tick-ms N --metrics-port N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --quota-principal-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N --sasl-scram-file PATH --acl-file PATH --allow-unclean-election --allow-auto-topic-creation --make-scram USER < password\n\nEvery flag can also arrive via XKAFKA_ARGS (word-split, prepended to argv)."
+                    "xkafka-broker --id N --port N --dir PATH --cluster-id ID --voter ID@HOST:PORT --election-ticks N --isr-timeout-ticks N --tick-ms N --persistence durable|mapped --msync-interval-ms N --low-latency --metrics-port N --sasl-plain-users user:pass,user2:pass2 --quota-client-bytes N --quota-principal-bytes N --tls-cert PATH --tls-key PATH --disk-reserve-bytes N --sasl-scram-file PATH --acl-file PATH --allow-unclean-election --allow-auto-topic-creation --make-scram USER < password\n\nEvery flag can also arrive via XKAFKA_ARGS (word-split, prepended to argv)."
                 );
                 return;
             }
