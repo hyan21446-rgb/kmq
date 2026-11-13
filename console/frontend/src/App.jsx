@@ -1,0 +1,245 @@
+import { StrictMode, useEffect, useState, useCallback } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  ApiOutlined, AlertOutlined, DatabaseOutlined, TeamOutlined, FileSearchOutlined,
+  ReloadOutlined,
+} from '@ant-design/icons'
+import {
+  ConfigProvider, Layout, Menu, Card, Table, Tag, Statistic, Row, Col, Space,
+  Button, Typography, Popconfirm, message, Tooltip,
+} from 'antd'
+import './index.css'
+
+const { Header, Sider, Content } = Layout
+const { Title, Text } = Typography
+
+const api = (path, opts) => fetch(`/api${path}`, {
+  headers: { 'Content-Type': 'application/json' }, ...opts,
+}).then(async (r) => {
+  if (!r.ok) throw new Error((await r.text()) || r.statusText)
+  const t = await r.text()
+  return t ? JSON.parse(t) : null
+})
+
+function usePoll(fn, ms, deps) {
+  const [data, setData] = useState(null)
+  const [err, setErr] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const run = useCallback(() => {
+    fn().then((d) => { setData(d); setErr(null) })
+      .catch((e) => setErr(String(e.message || e)))
+      .finally(() => setLoading(false))
+  }, deps)
+  useEffect(() => {
+    run()
+    if (!ms) return undefined
+    const h = setInterval(run, ms)
+    return () => clearInterval(h)
+  }, [run, ms])
+  return { data, err, loading, refresh: run }
+}
+
+function Overview() {
+  const { data, err, loading, refresh } = usePoll(() => api('/overview'), 5000, [])
+  return (
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+      <Row gutter={16}>
+        {[
+          ['Brokers up', data?.brokersUp ?? '-', data?.brokersUp === 0 ? 'red' : 'green'],
+          ['Brokers', data?.brokers ?? '-'],
+          ['Topics', data?.topics ?? '-'],
+          ['Under-replicated', data?.underReplicated ?? '-', data?.underReplicated > 0 ? 'orange' : 'green'],
+          ['Leaderless', data?.leaderless ?? '-', data?.leaderless > 0 ? 'red' : 'green'],
+        ].map(([k, v, c]) => (
+          <Col key={k} span={4}>
+            <Card size="small"><Statistic title={k} value={v} styles={{ content: { color: c } }} /></Card>
+          </Col>
+        ))}
+        <Col span={4}>
+          <Card size="small">
+            <Statistic title="Controller" value={data ? ' ' : '-'}
+              formatter={() => <Text strong style={{ fontSize: 14 }}>{data?.controller ?? '—'}</Text>} />
+          </Card>
+        </Col>
+      </Row>
+      {err && <Card size="small"><Text type="danger">{err}</Text></Card>}
+      <Text type="secondary">auto-refresh 5s · <a onClick={refresh}><ReloadOutlined /> refresh</a></Text>
+    </Space>
+  )
+}
+
+function Cluster() {
+  const { data, err } = usePoll(() => api('/cluster'), 5000, [])
+  const columns = [
+    { title: 'ID', dataIndex: 'id', key: 'id' },
+    { title: 'Host', key: 'host', render: (_, r) => `${r.host}:${r.port}` },
+    { title: 'Controller', key: 'c', render: (_, r) => (r.controller ? <Tag color="gold">controller</Tag> : <Tag>broker</Tag>) },
+    {
+      title: 'Alive', key: 'a', render: (_, r) => (r.alive
+        ? <Tag color="green">alive</Tag> : <Tag color="red">down</Tag>),
+    },
+  ]
+  return (
+    <Space orientation="vertical" style={{ width: '100%' }}>
+      <Title level={5}>Controller: {data?.controller ?? (err || '…')}</Title>
+      <Table rowKey="id" size="small" loading={!data && !err} columns={columns}
+        dataSource={data?.brokers || []} pagination={false} />
+    </Space>
+  )
+}
+
+function Topics() {
+  const { data, err, refresh } = usePoll(() => api('/topics'), 0, [])
+  const [msg, ctx] = message.useMessage()
+  const del = async (name) => {
+    try {
+      await api(`/topics/${name}`, { method: 'DELETE' })
+      msg.success(`topic ${name} deleted`)
+      refresh()
+    } catch (e) { msg.error(String(e.message || e)) }
+  }
+  const columns = [
+    {
+      title: 'Topic', dataIndex: 'name', key: 'n', render: (n, r) => (
+        <Space>{n}{r.internal && <Tag color="purple">internal</Tag>}</Space>
+      ),
+    },
+    { title: 'Partitions', key: 'p', render: (_, r) => r.partitions.length },
+    { title: 'URP', dataIndex: 'underReplicated', key: 'u', render: (v) => (v > 0 ? <Tag color="orange">{v}</Tag> : 0) },
+    { title: 'Leaderless', dataIndex: 'leaderless', key: 'l', render: (v) => (v > 0 ? <Tag color="red">{v}</Tag> : 0) },
+    {
+      title: '', key: 'op', width: 90, render: (_, r) => r.internal ? null : (
+        <Popconfirm title={`Delete topic ${r.name}?`} okType="danger" onConfirm={() => del(r.name)}>
+          <Button danger size="small">Delete</Button>
+        </Popconfirm>
+      ),
+    },
+  ]
+  const expanded = (rec) => (
+    <Table rowKey="partition" size="small" pagination={false}
+      columns={[
+        { title: 'Partition', dataIndex: 'partition', key: 'p' },
+        { title: 'Leader', dataIndex: 'leader', key: 'l' },
+        { title: 'Epoch', dataIndex: 'leaderEpoch', key: 'e' },
+        { title: 'ISR', dataIndex: 'isr', key: 'i' },
+        { title: 'Replicas', dataIndex: 'replicas', key: 'r' },
+        {
+          title: 'State', key: 's', render: (_, p) => (p.state === 'ok'
+            ? <Tag color="green">ok</Tag> : <Tag color="orange">{p.state}</Tag>),
+        },
+      ]}
+      dataSource={rec.partitions} />
+  )
+  return (
+    <Space orientation="vertical" style={{ width: '100%' }}>
+      {ctx}
+      {err && <Text type="danger">{err}</Text>}
+      <Table rowKey="name" size="small" loading={!data && !err} columns={columns}
+        dataSource={data || []} pagination={false} expandable={{ expandedRowRender: expanded }} />
+    </Space>
+  )
+}
+
+function Groups() {
+  const { data, err, refresh } = usePoll(() => api('/groups'), 0, [])
+  const [sel, setSel] = useState(null)
+  const { data: off } = usePoll(
+    () => (sel ? api(`/groups/${sel}/offsets`) : Promise.resolve(null)), 0, [sel],
+  )
+  const columns = [
+    { title: 'Group', dataIndex: 'group', key: 'g' },
+    { title: 'State', dataIndex: 'state', key: 's', render: (s) => <Tag>{s}</Tag> },
+    { title: 'Members', dataIndex: 'members', key: 'm' },
+    {
+      title: '', key: 'op', width: 110, render: (_, r) => (
+        <Button size="small" onClick={() => setSel(r.group)}>Offsets</Button>
+      ),
+    },
+  ]
+  return (
+    <Space orientation="vertical" style={{ width: '100%' }}>
+      {err && <Text type="danger">{err}</Text>}
+      <Table rowKey="group" size="small" loading={!data && !err} columns={columns}
+        dataSource={data || []} pagination={false} />
+      {sel && (
+        <Card size="small" title={`Offsets · ${sel}`}>
+          <Table rowKey={(r) => `${r.topic}-${r.partition}`} size="small" pagination={false}
+            dataSource={off || []}
+            columns={[
+              { title: 'Topic', dataIndex: 'topic', key: 't' },
+              { title: 'Partition', dataIndex: 'partition', key: 'p' },
+              { title: 'Commit', key: 'c', render: (_, r) => (
+                <Tooltip title={r.offset}><code>{String(r.offset).slice(0, 40)}</code></Tooltip>
+              ) },
+              {
+                title: '', key: 'r', render: (_, r) => (
+                  <Popconfirm title={`Reset ${r.topic}-${r.partition} to earliest?`}
+                    okType="danger" onConfirm={async () => {
+                      await api(`/groups/${sel}/offsets`, {
+                        method: 'POST',
+                        body: JSON.stringify({ topic: r.topic, partitions: [r.partition], to: 'earliest' }),
+                      })
+                      message.success('offset reset')
+                    }}>
+                    <Button danger size="small">Reset</Button>
+                  </Popconfirm>
+                ),
+              },
+            ]} />
+        </Card>
+      )}
+    </Space>
+  )
+}
+
+function Audit() {
+  const { data, err } = usePoll(() => api('/audit?limit=100'), 0, [])
+  return (
+    <Table rowKey={(r, i) => i} size="small" loading={!data && !err}
+      dataSource={data || []} pagination={{ pageSize: 15 }}
+      columns={[
+        { title: 'Time', dataIndex: 'ts', key: 't', render: (t) => new Date(t).toLocaleString() },
+        { title: 'Action', dataIndex: 'action', key: 'a', render: (a) => <Tag color="blue">{a}</Tag> },
+        { title: 'Target', dataIndex: 'target', key: 'g' },
+        { title: 'Detail', dataIndex: 'detail', key: 'd', ellipsis: true },
+      ]} />
+  )
+}
+
+const items = [
+  { key: 'overview', icon: <ApiOutlined />, label: 'Overview' },
+  { key: 'cluster', icon: <AlertOutlined />, label: 'Brokers' },
+  { key: 'topics', icon: <DatabaseOutlined />, label: 'Topics' },
+  { key: 'groups', icon: <TeamOutlined />, label: 'Groups' },
+  { key: 'audit', icon: <FileSearchOutlined />, label: 'Audit' },
+]
+
+function App() {
+  const [page, setPage] = useState('overview')
+  return (
+    <ConfigProvider theme={{ token: { borderRadius: 4 } }}>
+      <Layout style={{ minHeight: '100vh' }}>
+        <Header style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <Title level={4} style={{ color: '#fff', margin: 0 }}>xkafka console</Title>
+          <Text style={{ color: 'rgba(255,255,255,.55)' }}>cluster ops · demo @ 127.0.0.1:9092</Text>
+        </Header>
+        <Layout>
+          <Sider theme="light" width={160}>
+            <Menu mode="inline" selectedKeys={[page]} items={items} onClick={(e) => setPage(e.key)} />
+          </Sider>
+          <Content style={{ padding: 20, background: '#f5f5f5' }}>
+            {page === 'overview' && <Overview />}
+            {page === 'cluster' && <Cluster />}
+            {page === 'topics' && <Topics />}
+            {page === 'groups' && <Groups />}
+            {page === 'audit' && <Audit />}
+          </Content>
+        </Layout>
+      </Layout>
+    </ConfigProvider>
+  )
+}
+
+createRoot(document.getElementById('root')).render(
+  <StrictMode><App /></StrictMode>,
+)

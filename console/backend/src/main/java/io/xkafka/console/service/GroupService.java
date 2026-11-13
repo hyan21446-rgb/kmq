@@ -58,12 +58,21 @@ public class GroupService {
         Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> ends =
                 admin.listOffsets(specs).all().get();
         List<OffsetRow> rows = new ArrayList<>();
-        new TreeMap<>(committed).forEach((tp, off) -> {
-            long end = ends.containsKey(tp) ? ends.get(tp).offset() : -1;
-            long pos = off == null ? -1 : off.offset();
-            rows.add(new OffsetRow(tp.topic(), tp.partition(), pos, end,
-                    pos < 0 || end < 0 ? -1 : end - pos));
-        });
+        // TopicPartition is not Comparable - sort after mapping, not via TreeMap.
+        committed.entrySet().stream()
+                .sorted((a, b) -> {
+                    int byTopic = a.getKey().topic().compareTo(b.getKey().topic());
+                    return byTopic != 0 ? byTopic
+                            : Integer.compare(a.getKey().partition(), b.getKey().partition());
+                })
+                .forEach((e) -> {
+                    TopicPartition tp = e.getKey();
+                    OffsetAndMetadata off = e.getValue();
+                    long end = ends.containsKey(tp) ? ends.get(tp).offset() : -1;
+                    long pos = off == null ? -1 : off.offset();
+                    rows.add(new OffsetRow(tp.topic(), tp.partition(), pos, end,
+                            pos < 0 || end < 0 ? -1 : end - pos));
+                });
         return rows;
     }
 
