@@ -67,7 +67,7 @@ pub const V_BEGIN_QUORUM_EPOCH: i16 = 0;
 pub const V_END_QUORUM_EPOCH: i16 = 0;
 pub const V_RAFT: i16 = 0;
 pub const V_ISR_REPORT: i16 = 0;
-pub const V_DESCRIBE_CLUSTER: i16 = 0;
+pub const V_DESCRIBE_CLUSTER: i16 = 4;
 pub const V_ALTER_REASSIGN_PARTITIONS: i16 = 0;
 
 pub const NONE: i16 = 0;
@@ -150,14 +150,19 @@ pub fn supported_apis() -> Vec<(i16, i16, i16)> {
         (TXN_OFFSET_COMMIT, V_TXN_OFFSET_COMMIT, V_TXN_OFFSET_COMMIT),
         (RAFT, V_RAFT, V_RAFT),
         (ISR_REPORT, V_ISR_REPORT, V_ISR_REPORT),
-        (DESCRIBE_CLUSTER, V_DESCRIBE_CLUSTER, V_DESCRIBE_CLUSTER),
+        (DESCRIBE_CLUSTER, 0, V_DESCRIBE_CLUSTER),
         (ALTER_REASSIGN_PARTITIONS, V_ALTER_REASSIGN_PARTITIONS, V_ALTER_REASSIGN_PARTITIONS),
     ]
 }
 
 pub fn request_header_flexible(api_key: i16, version: i16) -> bool {
     match api_key {
+        // ApiVersions pins its header to v2 from v3 on (i16 client_id plus
+        // a one-byte tag section) while v0-2 stay classic.
         API_VERSIONS => version >= 3,
+        // DescribeCluster was born flexible (KIP-919): every version
+        // carries a v2 header (tag byte) and a flexible body.
+        DESCRIBE_CLUSTER => true,
         PRODUCE => version >= 9,
         FETCH => version >= 12,
         LIST_OFFSETS => version >= 6,

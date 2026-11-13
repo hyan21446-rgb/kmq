@@ -368,7 +368,7 @@ impl Client {
     ) -> Result<(i32, Vec<(i32, String, i32)>)> {
         let body = encode_describe_cluster_request(
             0,
-            &DescribeClusterRequest { include_cluster_authorized_operations: false },
+            &DescribeClusterRequest { include_cluster_authorized_operations: false, endpoint_type: 2 },
         )
         .map_err(|e| err(e.to_string()))?;
         let raw = self.call(DESCRIBE_CLUSTER, 0, &body).await?;

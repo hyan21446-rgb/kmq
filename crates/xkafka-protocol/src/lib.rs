@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn describe_cluster_roundtrip() {
-        let req = DescribeClusterRequest { include_cluster_authorized_operations: false };
+        let req = DescribeClusterRequest { include_cluster_authorized_operations: false, endpoint_type: 2 };
         let body = roundtrip_frame(DESCRIBE_CLUSTER, 0, &encode_describe_cluster_request(0, &req).unwrap());
         assert_eq!(decode_describe_cluster_request(0, &body).unwrap(), req);
         let resp = DescribeClusterResponse {
@@ -50,12 +50,19 @@ mod tests {
             error_code: NONE,
             error_message: None,
             endpoint_type: 1,
+            cluster_id: "demo".into(),
             controller_id: 2,
-            brokers: vec![DescribeClusterBroker { broker_id: 2, host: "127.0.0.1".into(), port: 9092 }],
+            brokers: vec![DescribeClusterBroker { broker_id: 2, host: "127.0.0.1".into(), port: 9092, rack: None }],
             cluster_authorized_operations: 0,
         };
         let encoded = encode_describe_cluster_response(0, &resp).unwrap();
-        assert_eq!(decode_describe_cluster_response(0, &encoded).unwrap(), resp);
+        let back = decode_describe_cluster_response(0, &encoded).unwrap();
+        // v0 carries no endpoint_type byte (official schema), so it comes
+        // back as the broker-endpoint default; everything else survives.
+        assert_eq!(back.controller_id, resp.controller_id);
+        assert_eq!(back.brokers, resp.brokers);
+        assert_eq!(back.cluster_id, resp.cluster_id);
+        assert_eq!(back.endpoint_type, 2);
         assert!(broker_api_versions().api_keys.iter().any(|(key, _, _)| *key == DESCRIBE_CLUSTER));
     }
 

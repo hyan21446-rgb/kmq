@@ -56,6 +56,11 @@ impl<'a> Decoder<'a> {
         Ok(self.read_u8()? as i8)
     }
 
+    /// Look at the next byte without consuming it.
+    pub fn peek_u8(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
+
     pub fn read_bool(&mut self) -> Result<bool> {
         Ok(self.read_u8()? != 0)
     }

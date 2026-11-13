@@ -1595,9 +1595,9 @@ fn dispatch_running(
             Ok(req) => Action::Respond(node.delete_records(&req)),
             Err(_) => Action::Close,
         },
-        DESCRIBE_CLUSTER if version == V_DESCRIBE_CLUSTER => {
+        DESCRIBE_CLUSTER if (0..=V_DESCRIBE_CLUSTER).contains(&version) => {
             match decode_describe_cluster_request(version, body) {
-                Ok(_) => Action::Respond(node.describe_cluster()),
+                Ok(_) => Action::Respond(node.describe_cluster(version)),
                 Err(_) => Action::Close,
             }
         }

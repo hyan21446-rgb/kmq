@@ -1117,7 +1117,7 @@ impl Node {
     /// live controller id and every configured broker endpoint. The broker
     /// list is the same source Metadata reports, so the two APIs can never
     /// disagree.
-    pub(crate) fn describe_cluster(&self) -> Vec<u8> {
+    pub(crate) fn describe_cluster(&self, version: i16) -> Vec<u8> {
         let brokers = self
             .metadata_brokers()
             .into_iter()
@@ -1125,15 +1125,17 @@ impl Node {
                 broker_id: broker.node_id,
                 host: broker.host,
                 port: broker.port,
+                rack: broker.rack,
             })
             .collect();
         encode_describe_cluster_response(
-            0,
+            version,
             &DescribeClusterResponse {
                 throttle_ms: 0,
                 error_code: NONE,
                 error_message: None,
                 endpoint_type: 1,
+                cluster_id: self.cluster_id.clone(),
                 controller_id: self.raft.leader_id().unwrap_or(-1),
                 brokers,
                 cluster_authorized_operations: 0,
@@ -4746,7 +4748,7 @@ mod tests {
     fn describe_cluster_reports_the_controller_and_brokers() {
         let dir = scratch("describe-cluster");
         let mut node = Node::open(&crate::BrokerConfig::new(1, &dir), 1).unwrap();
-        let body = node.describe_cluster();
+        let body = node.describe_cluster(0);
         let resp = decode_describe_cluster_response(0, &body).unwrap();
         assert_eq!(resp.error_code, NONE);
         assert_eq!(resp.controller_id, 1, "single-node cluster leads itself");

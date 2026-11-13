@@ -75,13 +75,14 @@ pub struct DeleteRecordsResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescribeClusterRequest {
     pub include_cluster_authorized_operations: bool,
+    pub endpoint_type: i8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescribeClusterBroker {
     pub broker_id: i32,
     pub host: String,
-    pub port: i32,
+    pub port: i32,    pub rack: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +94,7 @@ pub struct DescribeClusterResponse {
     pub controller_id: i32,
     pub brokers: Vec<DescribeClusterBroker>,
     pub cluster_authorized_operations: i32,
+    pub cluster_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,65 +225,185 @@ pub fn decode_alter_reassign_partitions_response(
 
 /// DescribeCluster (api 60, v0 — not flexible).
 pub fn encode_describe_cluster_request(version: i16, req: &DescribeClusterRequest) -> Result<Vec<u8>> {
-    if version != 0 {
+    if !(0..=4).contains(&version) {
         return Err(unsupported(version));
     }
     let mut out = Vec::new();
     write_bool(&mut out, req.include_cluster_authorized_operations);
+    if version >= 1 {
+        write_i8(&mut out, req.endpoint_type);
+    }
+    write_tags(&mut out);
     Ok(out)
 }
 
+#[cfg(test)]
+mod describe_cluster_v3_v4_wire_tests {
+    use super::*;
+
+    fn v4_request_body() -> Vec<u8> {
+        // Official flexible body: int8 include=false, int8 endpoint_type=2
+        // (broker), empty tagged section.
+        vec![0x00, 0x02, 0x00]
+    }
+
+    #[test]
+    fn v4_flexible_request_decodes() {
+        let req = decode_describe_cluster_request(4, &v4_request_body())
+            .expect("v4 flexible body decodes");
+        assert!(!req.include_cluster_authorized_operations);
+        assert_eq!(req.endpoint_type, 2);
+    }
+
+    #[test]
+    fn v3_flexible_request_decodes() {
+        let req = decode_describe_cluster_request(3, &v4_request_body())
+            .expect("v3 flexible body decodes");
+        assert_eq!(req.endpoint_type, 2);
+    }
+
+    #[test]
+    fn v4_response_encodes_flexible() {
+        let resp = DescribeClusterResponse {
+            throttle_ms: 0,
+            error_code: 0,
+            error_message: None,
+            endpoint_type: 2,
+            cluster_id: "demo".into(),
+            controller_id: 1,
+            brokers: vec![DescribeClusterBroker {
+                broker_id: 1,
+                host: "127.0.0.1".into(),
+                port: 9092,
+                rack: None,
+            }],
+            cluster_authorized_operations: -1,
+        };
+        let bytes = encode_describe_cluster_response(4, &resp).expect("v4 encodes");
+        // Flexible body: trailing tag byte, compact array count (1 => 0x02),
+        // and cluster_id always present.
+        assert_eq!(*bytes.last().unwrap(), 0x00, "trailing tags: {bytes:02x?}");
+        assert!(bytes.contains(&0x02), "compact array count: {bytes:02x?}");
+        // v0 shares the flexible body; only the header differs.
+        let v0 = encode_describe_cluster_response(0, &resp).expect("v0 encodes");
+        assert_eq!(*v0.last().unwrap(), 0x00, "v0 also ends in tags: {v0:02x?}");
+        // and v0 carries no endpoint byte: same cluster_id position shifts.
+        assert_ne!(v0.len(), bytes.len(), "v0 drops the endpoint byte");
+    }
+}
+
+mod describe_cluster_v0_wire_tests {
+    use super::*;
+
+    #[test]
+    fn v0_empty_body_is_the_standard_form() {
+        // Real Kafka's DescribeCluster v0 request has NO fields; the
+        // official clients send an empty body. This must decode.
+        let req = decode_describe_cluster_request(0, &[]).expect("empty v0 body decodes");
+        assert!(!req.include_cluster_authorized_operations);
+    }
+
+    #[test]
+    fn v0_with_legacy_bool_still_decodes() {
+        // xkafka's own client historically sent the v1 flag byte inside
+        // v0; keep accepting it so old binaries stay connected.
+        let req = decode_describe_cluster_request(0, &[1]).expect("legacy 1-byte body decodes");
+        assert!(req.include_cluster_authorized_operations);
+    }
+}
+
 pub fn decode_describe_cluster_request(version: i16, buf: &[u8]) -> Result<DescribeClusterRequest> {
-    if version != 0 {
+    if !(0..=4).contains(&version) {
         return Err(unsupported(version));
     }
     let mut dec = Decoder::new(buf);
-    let include_cluster_authorized_operations = dec.read_bool()?;
+    let include_cluster_authorized_operations = if dec.remaining() >= 1 {
+        dec.read_bool()?
+    } else {
+        false
+    };
+    let endpoint_type = if version >= 1 && dec.remaining() >= 1 {
+        dec.read_i8()?
+    } else {
+        2 // broker endpoints (KIP-919), xkafka serves both on one port
+    };
+    if dec.remaining() > 0 {
+        dec.read_tagged_fields()?;
+    }
     finish(&dec)?;
-    Ok(DescribeClusterRequest { include_cluster_authorized_operations })
+    Ok(DescribeClusterRequest {
+        include_cluster_authorized_operations,
+        endpoint_type,
+    })
 }
 
 pub fn encode_describe_cluster_response(version: i16, resp: &DescribeClusterResponse) -> Result<Vec<u8>> {
-    if version != 0 {
+    if !(0..=4).contains(&version) {
         return Err(unsupported(version));
     }
+    // The body schema is flexible at every version (KIP-482 style message
+    // born flexible); only the header turns flexible at v3.
     let mut out = Vec::new();
     write_i32(&mut out, resp.throttle_ms);
     write_i16(&mut out, resp.error_code);
-    write_nullable_string(&mut out, resp.error_message.as_deref());
-    write_i8(&mut out, resp.endpoint_type);
+    write_compact_nullable_string(&mut out, resp.error_message.as_deref());
+    if version >= 1 {
+        write_i8(&mut out, resp.endpoint_type);
+    }
+    write_compact_string(&mut out, &resp.cluster_id);
     write_i32(&mut out, resp.controller_id);
-    write_array_len(&mut out, resp.brokers.len());
+    write_compact_array_len(&mut out, resp.brokers.len());
     for broker in &resp.brokers {
         write_i32(&mut out, broker.broker_id);
-        write_string(&mut out, &broker.host);
+        write_compact_string(&mut out, &broker.host);
         write_i32(&mut out, broker.port);
+        write_compact_nullable_string(&mut out, broker.rack.as_deref());
+        // Every element of a compact array carries its own tagged section.
+        write_tags(&mut out);
     }
     write_i32(&mut out, resp.cluster_authorized_operations);
+    write_tags(&mut out);
     Ok(out)
 }
 
 pub fn decode_describe_cluster_response(version: i16, buf: &[u8]) -> Result<DescribeClusterResponse> {
-    if version != 0 {
+    if !(0..=4).contains(&version) {
         return Err(unsupported(version));
     }
     let mut dec = Decoder::new(buf);
     let throttle_ms = dec.read_i32()?;
     let error_code = dec.read_i16()?;
-    let error_message = dec.read_nullable_string()?;
-    let endpoint_type = dec.read_i8()?;
+    let error_message = dec.read_compact_nullable_string()?;
+    let endpoint_type = if version >= 1 {
+        dec.read_i8()?
+    } else {
+        2
+    };
+    let cluster_id = dec.read_compact_string()?;
     let controller_id = dec.read_i32()?;
-    let len = dec.read_array_len()?;
+    let len = dec.read_compact_array_len()?;
     let mut brokers = Vec::with_capacity(len);
     for _ in 0..len {
         let broker_id = dec.read_i32()?;
-        let host = dec.read_string()?;
+        let host = dec.read_compact_string()?;
         let port = dec.read_i32()?;
-        brokers.push(DescribeClusterBroker { broker_id, host, port });
+        let rack = dec.read_compact_nullable_string()?;
+        dec.read_tagged_fields()?;
+        brokers.push(DescribeClusterBroker { broker_id, host, port, rack });
     }
     let cluster_authorized_operations = dec.read_i32()?;
+    dec.read_tagged_fields()?;
     finish(&dec)?;
-    Ok(DescribeClusterResponse { throttle_ms, error_code, error_message, endpoint_type, controller_id, brokers, cluster_authorized_operations })
+    Ok(DescribeClusterResponse {
+        throttle_ms,
+        error_code,
+        error_message,
+        endpoint_type,
+        cluster_id,
+        controller_id,
+        brokers,
+        cluster_authorized_operations,
+    })
 }
 
 pub fn encode_delete_records_request(version: i16, req: &DeleteRecordsRequest) -> Result<Vec<u8>> {
