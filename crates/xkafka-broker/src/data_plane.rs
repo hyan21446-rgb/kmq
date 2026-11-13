@@ -338,17 +338,37 @@ impl DataPlane {
         let routes = self.routes.clone();
         let task = tokio::spawn(async move {
             while let Some(first) = rx.recv().await {
-                let mut size = first.raw.len();
-                let mut group = vec![first];
-                // Bounded coalescing window, no acknowledged data is left unflushed.
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                while group.len() < GROUP_LIMIT && size < GROUP_BYTES {
-                    let Ok(next) = rx.try_recv() else {
-                        break;
-                    };
-                    size += next.raw.len();
-                    group.push(next);
+            let mut size = first.raw.len();
+            let mut group = vec![first];
+            // Nagle-style coalescing: ship as soon as the group is full,
+            // wait at most 1ms when it is not, and wake the moment a
+            // queued request arrives — never sleep with a full bus.
+            while group.len() < GROUP_LIMIT && size < GROUP_BYTES {
+                let Ok(next) = rx.try_recv() else {
+                    break;
+                };
+                size += next.raw.len();
+                group.push(next);
+            }
+            if group.len() < GROUP_LIMIT && size < GROUP_BYTES {
+                let window = tokio::time::sleep(Duration::from_millis(1));
+                tokio::pin!(window);
+                loop {
+                    tokio::select! {
+                        _ = &mut window => break,
+                        next = rx.recv() => match next {
+                            Some(next) => {
+                                size += next.raw.len();
+                                group.push(next);
+                                if group.len() >= GROUP_LIMIT || size >= GROUP_BYTES {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                 }
+            }
                 let guard = gate.clone().lock_owned().await;
                 let permit = slots
                     .clone()
