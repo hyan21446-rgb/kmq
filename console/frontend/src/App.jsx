@@ -67,24 +67,22 @@ function Overview() {
   const { data, err, loading, refresh } = usePoll(() => api('/overview'), 5000, [])
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
-      <Row gutter={16}>
+      <Row gutter={[16, 16]}>
         {[
           ['Brokers up', data?.brokersUp ?? '-', data?.brokersUp === 0 ? 'red' : 'green'],
           ['Brokers', data?.brokers ?? '-'],
           ['Topics', data?.topics ?? '-'],
           ['Under-replicated', data?.underReplicated ?? '-', data?.underReplicated > 0 ? 'orange' : 'green'],
           ['Leaderless', data?.leaderless ?? '-', data?.leaderless > 0 ? 'red' : 'green'],
+          ['Controller', data?.controller ?? '-'],
         ].map(([k, v, c]) => (
-          <Col key={k} span={4}>
-            <Card size="small"><Statistic title={k} value={v} styles={{ content: { color: c } }} /></Card>
+          <Col key={k} xs={24} sm={12} md={8} lg={4}>
+            <Card size="small">
+              <Statistic title={k} value={v}
+                styles={{ content: { fontSize: 16, color: c, whiteSpace: 'nowrap' } }} />
+            </Card>
           </Col>
         ))}
-        <Col span={4}>
-          <Card size="small">
-            <Statistic title="Controller" value={data ? ' ' : '-'}
-              formatter={() => <Text strong style={{ fontSize: 14 }}>{data?.controller ?? '—'}</Text>} />
-          </Card>
-        </Col>
       </Row>
       {err && <Card size="small"><Text type="danger">{err}</Text></Card>}
       <Text type="secondary">auto-refresh 5s · <a onClick={refresh}><ReloadOutlined /> refresh</a></Text>
@@ -106,7 +104,7 @@ function Cluster() {
   return (
     <Space orientation="vertical" style={{ width: '100%' }}>
       <Title level={5}>Controller: {data?.controller ?? (err || '…')}</Title>
-      <Table rowKey="id" size="small" loading={!data && !err} columns={columns}
+      <Table scroll={{ x: 'max-content' }} rowKey="id" size="small" loading={!data && !err} columns={columns}
         dataSource={data?.brokers || []} pagination={false} />
     </Space>
   )
@@ -140,7 +138,7 @@ function Topics() {
     },
   ]
   const expanded = (rec) => (
-    <Table rowKey="partition" size="small" pagination={false}
+    <Table scroll={{ x: 'max-content' }} rowKey="partition" size="small" pagination={false}
       columns={[
         { title: 'Partition', dataIndex: 'partition', key: 'p' },
         { title: 'Leader', dataIndex: 'leader', key: 'l' },
@@ -158,7 +156,7 @@ function Topics() {
     <Space orientation="vertical" style={{ width: '100%' }}>
       {ctx}
       {err && <Text type="danger">{err}</Text>}
-      <Table rowKey="name" size="small" loading={!data && !err} columns={columns}
+      <Table scroll={{ x: 'max-content' }} rowKey="name" size="small" loading={!data && !err} columns={columns}
         dataSource={data || []} pagination={false} expandable={{ expandedRowRender: expanded }} />
     </Space>
   )
@@ -183,11 +181,11 @@ function Groups() {
   return (
     <Space orientation="vertical" style={{ width: '100%' }}>
       {err && <Text type="danger">{err}</Text>}
-      <Table rowKey="group" size="small" loading={!data && !err} columns={columns}
+      <Table scroll={{ x: 'max-content' }} rowKey="group" size="small" loading={!data && !err} columns={columns}
         dataSource={data || []} pagination={false} />
       {sel && (
         <Card size="small" title={`Offsets · ${sel}`}>
-          <Table rowKey={(r) => `${r.topic}-${r.partition}`} size="small" pagination={false}
+          <Table scroll={{ x: 'max-content' }} rowKey={(r) => `${r.topic}-${r.partition}`} size="small" pagination={false}
             dataSource={off || []}
             columns={[
               { title: 'Topic', dataIndex: 'topic', key: 't' },
@@ -219,7 +217,7 @@ function Groups() {
 function Audit() {
   const { data, err } = usePoll(() => api('/audit?limit=100'), 0, [])
   return (
-    <Table rowKey={(r, i) => i} size="small" loading={!data && !err}
+    <Table scroll={{ x: 'max-content' }} rowKey={(r, i) => i} size="small" loading={!data && !err}
       dataSource={data || []} pagination={{ pageSize: 15 }}
       columns={[
         { title: 'Time', dataIndex: 'ts', key: 't', render: (t) => new Date(t).toLocaleString() },
@@ -242,32 +240,31 @@ function App() {
   const [page, setPage] = useState('overview')
   return (
     <Layout style={{ minHeight: '100vh' }}>
-      <Header style={{ display: 'flex', alignItems: 'center' }}>
-        <div style={{ color: '#fff', fontSize: 18, fontWeight: 600, whiteSpace: 'nowrap' }}>
+      <Sider width={200} theme="dark">
+        <div style={{
+          height: 32, margin: 16, color: 'rgba(255,255,255,.85)',
+          fontSize: 16, fontWeight: 600, textAlign: 'center',
+        }}>
           Kafka Console
         </div>
-        <Text style={{ color: 'rgba(255,255,255,.45)', marginLeft: 16 }}>
-          xkafka demo · 127.0.0.1:9092
-        </Text>
-      </Header>
+        <Menu mode="inline" theme="dark" selectedKeys={[page]} items={items}
+          onClick={(e) => setPage(e.key)} defaultOpenKeys={['overview']} />
+      </Sider>
       <Layout>
-        <Sider width={180}>
-          <Menu mode="inline" selectedKeys={[page]} items={items}
-            onClick={(e) => setPage(e.key)} style={{ height: '100%', borderRight: 0 }} />
-        </Sider>
-        <Layout style={{ padding: '16px 24px 24px' }}>
-          <Content style={{ minHeight: 280 }}>
-            <Card>
-              {page === 'overview' && <Overview />}
-              {page === 'cluster' && <Cluster />}
-              {page === 'topics' && <Topics />}
-              {page === 'groups' && <Groups />}
-              {page === 'audit' && <Audit />}
-            </Card>
-          </Content>
-        </Layout>
+        <Header style={{ padding: '0 24px', background: '#fff' }}>
+          <Text strong style={{ fontSize: 16 }}>
+            {items.find((i) => i.key === page)?.label}
+          </Text>
+        </Header>
+        <Content style={{ margin: '24px 16px', padding: 24, minHeight: 280, background: '#fff' }}>
+          {page === 'overview' && <Overview />}
+          {page === 'cluster' && <Cluster />}
+          {page === 'topics' && <Topics />}
+          {page === 'groups' && <Groups />}
+          {page === 'audit' && <Audit />}
+        </Content>
+        <Footer style={{ textAlign: 'center' }}>xkafka console &copy;2026</Footer>
       </Layout>
-      <Footer style={{ textAlign: 'center' }}>xkafka console ©2026</Footer>
     </Layout>
   )
 }
