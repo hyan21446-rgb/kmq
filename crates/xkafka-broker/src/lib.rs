@@ -1178,8 +1178,11 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if header.api_key == FETCH && header.api_version == V_FETCH {
             let Ok(req) = decode_fetch_request(body) else { break };
             // Session lifecycle: mint, advance, or refuse loudly (70/71)
-            // so the client knows to rebuild with a full fetch.
-            let (session_id, session_error) = io.sessions.resolve(req.session_id, req.session_epoch);
+            // so the client knows to rebuild with a full fetch. The session
+            // also carries the cached partition set: incremental requests
+            // only carry a diff, so the fetch runs on the merged set.
+            let (session_id, session_error, effective_topics) =
+                io.sessions.resolve(req.session_id, req.session_epoch, &req.topics);
             if session_error != NONE {
                 let denial = xkafka_protocol::encode_fetch_response(&FetchResponse {
                     throttle_ms: 0,
@@ -1191,7 +1194,15 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     header.correlation_id, &denial).await.is_err() { break; }
                 continue;
             }
-            if !write_fetch(&mut stream, &io, &header, &req, &stop, &mut quota,
+            let eff_req = if effective_topics.len() == req.topics.len()
+                && effective_topics.iter().zip(&req.topics)
+                    .all(|(a, b)| a.name == b.name && a.partitions.len() == b.partitions.len())
+            {
+                &req
+            } else {
+                &FetchRequest { topics: effective_topics, ..req.clone() }
+            };
+            if !write_fetch(&mut stream, &io, &header, eff_req, &stop, &mut quota,
                 principal_ledger.as_ref(), principal.as_deref(), session_id,
                 client_traffic).await {
                 break;

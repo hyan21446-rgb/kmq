@@ -1887,19 +1887,53 @@ async fn fetch_sessions_mint_advance_and_fail_loudly() {
     let session = first.session_id;
     assert!(session != 0, "a full fetch must mint a session id");
 
-    // Sequential epochs keep it alive and echo the same id.
-    let second = raw_fetch(&mut client, session, 0).await;
+    // Incremental epochs: the first one carries 1 (kafka-clients semantics),
+    // then advances by one per acknowledged response.
+    let second = raw_fetch(&mut client, session, 1).await;
     assert_eq!((second.error_code, second.session_id), (NONE, session));
-    let third = raw_fetch(&mut client, session, 1).await;
+    let third = raw_fetch(&mut client, session, 2).await;
     assert_eq!(third.error_code, NONE);
 
     // A stale epoch is refused loudly.
-    let stale = raw_fetch(&mut client, session, 1).await;
+    let stale = raw_fetch(&mut client, session, 2).await;
     assert_eq!(stale.error_code, INVALID_FETCH_SESSION_EPOCH);
 
     // So is an unknown id.
     let unknown = raw_fetch(&mut client, 424_242, 0).await;
     assert_eq!(unknown.error_code, FETCH_SESSION_ID_NOT_FOUND);
+
+    broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn parked_fetch_wakes_when_produce_lands() {
+    // The consumer's long-poll fetch is in flight BEFORE any data exists.
+    // A later produce must wake the parked fetcher and return the records
+    // within the fetch max_wait budget (kafka-clients relies on this).
+    let dir = scratch("parked-fetch");
+    let broker = Broker::start(BrokerConfig::new(1, &dir)).await.expect("start");
+    let addr = format!("127.0.0.1:{}", broker.port());
+
+    let mut producer = Client::connect(&addr).await.expect("connect");
+    producer.create_topic("orders", 1, 1).await.expect("create");
+
+    // In-flight fetch over an empty partition, parked server-side.
+    let fetcher_addr = addr.clone();
+    let fetcher = tokio::spawn(async move {
+        let mut client = Client::connect(&fetcher_addr).await.expect("connect");
+        client.fetch("orders", 0, 0, READ_UNCOMMITTED).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    producer.produce("orders", 0, &[b"late"], 1).await.expect("produce");
+
+    let fetched = tokio::time::timeout(Duration::from_secs(3), fetcher)
+        .await
+        .expect("parked fetch must wake on produce")
+        .expect("fetch task")
+        .expect("fetch ok");
+    assert_eq!(record_values(&fetched), [b"late".to_vec()]);
 
     broker.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

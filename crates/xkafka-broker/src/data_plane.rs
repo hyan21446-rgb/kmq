@@ -84,14 +84,39 @@ fn available_bytes(root: &std::path::Path) -> Option<u64> {
 
 /// Incremental fetch session lifecycle: sessions are minted, epochs
 /// advance, and stale references fail loudly with the protocol's error
-/// codes so clients can rebuild. This is the protocol-correctness core
-/// — the response still carries the full topic set; the response-delta
-/// optimization lands when the consumer's serial fetch loop becomes a
-/// pooled pipeline that can benefit from smaller responses.
+/// codes so clients can rebuild.
+///
+/// Sessions also carry the **cached partition set** (真 Kafka 语义)：
+/// a full fetch installs the complete set; an incremental request
+/// carries only the *diff* (often an empty topic list), and the broker
+/// must serve the merged set — kafka-clients sends exactly that shape,
+/// so a session without a cache would answer empty forever.
 #[derive(Default)]
 pub(crate) struct FetchSessions {
     next_id: std::sync::atomic::AtomicI32,
-    entries: std::sync::Mutex<std::collections::HashMap<i32, i32>>,
+    entries: std::sync::Mutex<std::collections::HashMap<i32, Session>>,
+}
+
+/// One live fetch session: epoch plus the merged per-partition state.
+/// The cache stores each partition's last-seen `FetchPartition` (offset,
+/// max bytes, …): an incremental request only carries the diff, and the
+/// broker serves unchanged partitions from the cache — exactly 真 Kafka.
+struct Session {
+    epoch: i32,
+    partitions: std::collections::BTreeMap<String, std::collections::BTreeMap<i32, xkafka_protocol::FetchPartition>>,
+}
+
+/// Rebuild the effective topic set from a session's cached partitions.
+fn effective_from(
+    partitions: &std::collections::BTreeMap<String, std::collections::BTreeMap<i32, xkafka_protocol::FetchPartition>>,
+) -> Vec<xkafka_protocol::FetchTopic> {
+    partitions
+        .iter()
+        .map(|(name, parts)| xkafka_protocol::FetchTopic {
+            name: name.clone(),
+            partitions: parts.values().cloned().collect(),
+        })
+        .collect()
 }
 
 /// Cap on live sessions; beyond it the table resets wholesale. A fetch
@@ -102,34 +127,76 @@ const FETCH_SESSION_CAP: usize = 1024;
 const FULL_FETCH_EPOCH: i32 = -1;
 
 impl FetchSessions {
-    /// Resolve one request's (session_id, epoch). Returns the session
-    /// id to answer with and an error code: NONE, 70 (unknown id), or
-    /// 71 (stale epoch).
-    pub(crate) fn resolve(&self, requested: i32, epoch: i32) -> (i32, i16) {
+    /// Resolve one request's (session_id, epoch) against its cached
+    /// partition set. `topics` is the request's topic list (full set for
+    /// a full fetch, diff for an incremental one). Returns the session
+    /// id, an error code (NONE, 70 unknown id, 71 stale epoch), and the
+    /// effective topic set to fetch.
+    pub(crate) fn resolve(
+        &self,
+        requested: i32,
+        epoch: i32,
+        topics: &[xkafka_protocol::FetchTopic],
+    ) -> (i32, i16, Vec<xkafka_protocol::FetchTopic>) {
         use std::sync::atomic::Ordering;
+        use std::collections::BTreeMap;
+        use std::collections::BTreeSet;
         if requested == 0 {
-            // The full-fetch form mints a fresh session.
+            // The full-fetch form mints a fresh session with the full set.
             let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
             let mut entries = self.entries.lock().expect("fetch sessions lock");
             if entries.len() >= FETCH_SESSION_CAP {
                 entries.clear();
             }
-            entries.insert(id, 0);
-            return (id, NONE);
+            let mut partitions: BTreeMap<String, BTreeMap<i32, xkafka_protocol::FetchPartition>> = BTreeMap::new();
+            for topic in topics {
+                let set = partitions.entry(topic.name.clone()).or_default();
+                for part in &topic.partitions {
+                    set.insert(part.partition, part.clone());
+                }
+            }
+            let effective = effective_from(&partitions);
+            entries.insert(id, Session { epoch: 0, partitions });
+            return (id, NONE, effective);
         }
         let mut entries = self.entries.lock().expect("fetch sessions lock");
-        let Some(current) = entries.get_mut(&requested) else {
-            return (requested, FETCH_SESSION_ID_NOT_FOUND);
+        let Some(session) = entries.get_mut(&requested) else {
+            return (requested, FETCH_SESSION_ID_NOT_FOUND, Vec::new());
         };
         if epoch == FULL_FETCH_EPOCH {
-            *current = 0;
-            return (requested, NONE);
+            // Rebuild: replace the cached set with the request's full set.
+            session.epoch = 0;
+            session.partitions.clear();
+            for topic in topics {
+                let set = session.partitions.entry(topic.name.clone()).or_default();
+                for part in &topic.partitions {
+                    set.insert(part.partition, part.clone());
+                }
+            }
+            let effective = effective_from(&session.partitions);
+            return (requested, NONE, effective);
         }
-        if epoch != *current {
-            return (requested, INVALID_FETCH_SESSION_EPOCH);
+        // kafka-clients（官方 Java/Rust 客户端）在建立会话后的首个增量请求带
+        // epoch=1，此后每收到一次成功响应自增。session 铸造时存 0，因此接受
+        // current+1（即首增量 1、其后递增），与真 Kafka 的递增语义一致。
+        if epoch != session.epoch + 1 {
+            return (requested, INVALID_FETCH_SESSION_EPOCH, Vec::new());
         }
-        *current += 1;
-        (requested, NONE)
+        session.epoch = epoch;
+        // Incremental: merge the diff. A topic listed with an empty
+        // partition list removes its partitions from the session.
+        for topic in topics {
+            if topic.partitions.is_empty() {
+                session.partitions.remove(&topic.name);
+                continue;
+            }
+            let set = session.partitions.entry(topic.name.clone()).or_default();
+            for part in &topic.partitions {
+                set.insert(part.partition, part.clone());
+            }
+        }
+        let effective = effective_from(&session.partitions);
+        (requested, NONE, effective)
     }
 }
 
@@ -828,21 +895,41 @@ mod tests {
 
     #[test]
     fn fetch_sessions_mint_advance_and_refuse_stale() {
+        use xkafka_protocol::{FetchPartition, FetchTopic};
+        let part = |p: i32| FetchPartition {
+            partition: p,
+            current_leader_epoch: -1,
+            fetch_offset: 0,
+            last_fetched_epoch: -1,
+            log_start_offset: -1,
+            partition_max_bytes: 1048576,
+        };
+        let topics = |parts: &[i32]| vec![FetchTopic { name: "t".into(), partitions: parts.iter().map(|p| part(*p)).collect() }];
         let sessions = FetchSessions::default();
-        // Full-fetch form mints.
-        let (id, error) = sessions.resolve(0, 0);
+        // Full-fetch form mints (session epoch starts at 0).
+        let (id, error, effective) = sessions.resolve(0, 0, &topics(&[0, 1]));
         assert!(id != 0 && error == NONE);
-        // Sequential epochs advance.
-        assert_eq!(sessions.resolve(id, 0), (id, NONE));
-        assert_eq!(sessions.resolve(id, 1), (id, NONE));
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].partitions.len(), 2);
+        // Incremental with an EMPTY diff serves the cached partition set —
+        // this is the kafka-clients steady state after session establishment.
+        let (id2, error, effective) = sessions.resolve(id, 1, &[]);
+        assert_eq!(id2, id);
+        assert_eq!(error, NONE);
+        assert_eq!(effective[0].partitions.len(), 2, "空 diff 必须由会话缓存兜底");
+        // First incremental from kafka-clients carries epoch 1, then advances.
+        let (_, error, _) = sessions.resolve(id, 2, &topics(&[0]));
+        assert_eq!(error, NONE);
         // Skipping ahead or repeating is stale — the client rebuilds.
-        assert_eq!(sessions.resolve(id, 1), (id, INVALID_FETCH_SESSION_EPOCH));
-        assert_eq!(sessions.resolve(id, 5), (id, INVALID_FETCH_SESSION_EPOCH));
-        // The full-fetch epoch resets an existing session.
-        assert_eq!(sessions.resolve(id, -1), (id, NONE));
-        assert_eq!(sessions.resolve(id, 0), (id, NONE));
+        assert_eq!(sessions.resolve(id, 2, &[]), (id, INVALID_FETCH_SESSION_EPOCH, Vec::new()));
+        assert_eq!(sessions.resolve(id, 5, &[]), (id, INVALID_FETCH_SESSION_EPOCH, Vec::new()));
+        // The full-fetch epoch rebuilds an existing session.
+        let (_, error, effective) = sessions.resolve(id, -1, &topics(&[3]));
+        assert_eq!(error, NONE);
+        assert_eq!(effective[0].partitions.len(), 1);
+        assert_eq!(effective[0].partitions[0].partition, 3);
         // Unknown ids fail with 70.
-        assert_eq!(sessions.resolve(424242, 0), (424242, FETCH_SESSION_ID_NOT_FOUND));
+        assert_eq!(sessions.resolve(424242, 1, &[]), (424242, FETCH_SESSION_ID_NOT_FOUND, Vec::new()));
     }
 
     use super::*;
