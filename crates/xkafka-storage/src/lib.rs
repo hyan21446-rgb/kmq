@@ -518,13 +518,18 @@ impl Log {
             let len=batch_frame_len(&raw[position..])?;entries.push(BatchMeta::new(batch,position as u64,&raw[position..position+len]));position+=len;
         }
         let plan=self.producers.plan(&entries,self.next_offset).map_err(StorageError::Producer)?;
-        let mut first=None;let mut last=-1;
+        let mut first=None;let mut last=-1;let mut dup_count=0usize;
         for (meta,duplicate) in entries.iter().zip(plan) {
-            let (base,end)=if let Some(old)=duplicate {(old.base,old.end)} else {
+            let (base,end)=if let Some(old)=duplicate {dup_count+=1;(old.base,old.end)} else {
                 let result=self.append_buffered(&raw[meta.position as usize..(meta.position+meta.len) as usize],epoch)?;
                 (result.base_offset,result.last_offset+1)
             };
             first.get_or_insert(base);last=end-1;
+        }
+        if std::env::var("XKAFKA_APPEND_TRACE").as_deref() == Ok("1") {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            eprintln!("[append-trace] t={} base={} last={} leo={} dups={}",
+                now, first.unwrap_or(-1), last, self.next_offset, dup_count);
         }
         Ok(AppendResult {base_offset:first.unwrap_or(-1),last_offset:last,log_start_offset:self.log_start,log_end_offset:self.next_offset})
     }

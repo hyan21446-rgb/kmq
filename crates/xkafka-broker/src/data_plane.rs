@@ -741,6 +741,7 @@ impl DataPlane {
                         let allow_oversized = bytes == 0;
                         let replica = req.replica_id;
                         let request_epoch = part.current_leader_epoch;
+                        let tname = topic.name.clone();
                         let committed =
                             replica < 0 && req.isolation_level == ISOLATION_READ_COMMITTED;
                         let id = self.id;
@@ -778,6 +779,12 @@ impl DataPlane {
                                 };
                                 if !allow_oversized && records.len() > max.max(0) as usize {
                                     records.clear();
+                                }
+                                if std::env::var("XKAFKA_FETCH_TRACE").as_deref() == Ok("1") {
+                                    eprintln!(
+                                        "[fetch-trace] t={} {}-{} off={} hw={} lso={} leo={} n={} committed={}",
+                                        crate::node::now_ms(), tname, partition, offset, hw, lso, log.leo(), records.len(), committed
+                                    );
                                 }
                                 Ok(FetchResponsePartition {
                                     partition,
