@@ -85,6 +85,7 @@ use xkafka_protocol::{
     ADD_PARTITIONS_TO_TXN, ALTER_CONFIGS, API_VERSIONS, CREATE_PARTITIONS, CREATE_TOPICS, DELETE_TOPICS, DESCRIBE_CONFIGS,
     DESCRIBE_GROUPS, END_TXN, FETCH, FIND_COORDINATOR, HEARTBEAT,
     INIT_PRODUCER_ID, INVALID_REQUEST, ISR_REPORT, JOIN_GROUP, LEAVE_GROUP, LIST_GROUPS, LIST_OFFSETS, METADATA, NONE,
+    REBALANCE_IN_PROGRESS,
     OFFSET_COMMIT, OFFSET_FETCH, OFFSET_OUT_OF_RANGE, PRODUCE, RAFT, SYNC_GROUP, TXN_OFFSET_COMMIT,
     V_ADD_OFFSETS_TO_TXN,
     V_ADD_PARTITIONS_TO_TXN, V_ALTER_CONFIGS, V_API_VERSIONS, V_CREATE_PARTITIONS,
@@ -1237,9 +1238,18 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
             }
             Action::Later(rx) => {
-                let body = match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                // join/sync 的 pending park：rebalance 期间 leader 成员死亡时，幸存成员
+                // 要等 session timeout 过期、重新晋升才有结果——硬 10s 断连会把客户端
+                // 打进 Disconnect 重连循环，放大成消费停滞。拉长并容忍超时（回空错误而非断连）。
+                let body = match tokio::time::timeout(Duration::from_secs(40), rx).await {
                     Ok(Ok(body)) => body,
-                    _ => break,
+                    Ok(Err(_)) | Err(_) => {
+                        // 唤醒源消失（组被清）：回 REBALANCE_IN_PROGRESS 让客户端重试，不断连接
+                        let _ = write_response(&mut stream, header.api_key, header.api_version,
+                            header.correlation_id, &encode_pending_timeout(header.api_key)).await;
+                        continue;
+
+                    }
                 };
                 if client_traffic {
                     bill(principal_ledger.as_ref(), principal.as_deref(),
@@ -2211,5 +2221,21 @@ mod tests {
             "a partition that left the plan loses its pooled stream"
         );
         drop(listener);
+    }
+}
+
+/// pending join/sync 的 park 超时兜底：按 API 回 REBALANCE_IN_PROGRESS（不断连接）。
+fn encode_pending_timeout(api_key: i16) -> Vec<u8> {
+    match api_key {
+        JOIN_GROUP => encode_join_group_response(&JoinGroupResponse {
+            throttle_ms: 0, error_code: REBALANCE_IN_PROGRESS, generation_id: -1,
+            protocol_name: String::new(), leader: String::new(), member_id: String::new(),
+            members: Vec::new(),
+        }),
+        SYNC_GROUP => encode_sync_group_response(&SyncGroupResponse {
+            throttle_ms: 0, error_code: REBALANCE_IN_PROGRESS, assignment: Vec::new(),
+        }),
+        HEARTBEAT => encode_heartbeat_response(&HeartbeatResponse { throttle_ms: 0, error_code: REBALANCE_IN_PROGRESS }),
+        _ => Vec::new(), // 其余 API 不会 park
     }
 }

@@ -187,9 +187,11 @@ impl GroupCoordinator {
         }
         if group.members.is_empty() {
             group.add(member_id, instance, metadata, timeout, now_ms);
-            group.become_stable(1);
+            let gen = group.generation.saturating_add(1).max(1);
+            group.become_stable(gen);
             // Join finished; SyncGroup installs the assignment and moves to Stable.
             group.state = GroupState::Completing;
+            trace_group("join_empty_reuse", group_id, member_id, gen);
             return group.outcome(member_id, NONE, false);
         }
         let known = group.members.get(member_id).map(|member| member.metadata.clone());
@@ -200,6 +202,7 @@ impl GroupCoordinator {
             }
             GroupState::Completing if known.as_ref() == Some(&metadata) => {
                 group.touch(member_id, timeout, now_ms);
+                trace_group("join_completing_reuse", group_id, member_id, group.generation);
                 group.outcome(member_id, NONE, false)
             }
             GroupState::Preparing => {
@@ -231,6 +234,7 @@ impl GroupCoordinator {
                 continue;
             }
             let generation = group.generation.saturating_add(1).max(1);
+            trace_group("advance_promote", &name, "", generation);
             group.become_stable(generation);
             group.state = GroupState::Completing;
             let pending: Vec<String> = group.pending_join.iter().cloned().collect();
@@ -272,6 +276,7 @@ impl GroupCoordinator {
         }
         group.touch(member_id, group.members[member_id].session_timeout_ms, now_ms);
         if group.state == GroupState::Completing && member_id == group.leader {
+            trace_group("sync_install", group_id, member_id, generation);
             group.assignments.clear();
             for (member, assignment) in assignments {
                 group.assignments.insert(member.clone(), assignment.clone());
@@ -298,6 +303,7 @@ impl GroupCoordinator {
             return (own, woken);
         }
         if let Some(assignment) = group.assignments.get(member_id).cloned() {
+            trace_group("sync_member", group_id, member_id, generation);
             return (
                 SyncOutcome {
                     error: NONE,
@@ -352,6 +358,12 @@ impl GroupCoordinator {
         }
     }
 
+    fn trace_heartbeat(group_id: &str, member_id: &str, code: i16, state: &GroupState) {
+        if std::env::var("XKAFKA_GROUP_TRACE").is_ok() {
+            eprintln!("[group-trace] hb group={group_id} member={member_id} state={state:?} code={code}");
+        }
+    }
+
     pub fn leave(
         &mut self,
         group_id: &str,
@@ -370,6 +382,7 @@ impl GroupCoordinator {
         if !group.members.contains_key(member_id) {
             return UNKNOWN_MEMBER_ID;
         }
+        trace_group("leave", group_id, member_id, group.generation);
         group.drop_member(member_id);
         if group.members.is_empty() {
             group.state = GroupState::Empty;
@@ -510,6 +523,7 @@ impl GroupCoordinator {
             return;
         }
         for id in &dead {
+            trace_group("expire_drop", group_id, id, group.generation);
             group.drop_member(id);
         }
         if group.members.is_empty() {
@@ -529,6 +543,13 @@ impl GroupCoordinator {
         let id = self.next_member;
         self.next_member += 1;
         format!("m-{}-{id}", self.node_id)
+    }
+}
+
+fn trace_group(what: &str, group: &str, member: &str, generation: i32) {
+    if std::env::var("XKAFKA_GROUP_TRACE").is_ok() {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        eprintln!("[group-trace] {ms} {what} group={group} member={member} gen={generation}");
     }
 }
 
