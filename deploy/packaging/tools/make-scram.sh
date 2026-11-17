@@ -8,7 +8,7 @@
 # shell history and process listings; the broker does the hashing.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BROKER="$ROOT/lib/xkafka-broker"
+BROKER="$ROOT/lib/kmq-broker"
 [ -x "$BROKER" ] || { echo "make-scram.sh: $BROKER missing" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: make-scram.sh USER < password" >&2; exit 1; }
 exec "$BROKER" --make-scram "$1"

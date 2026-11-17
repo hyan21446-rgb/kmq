@@ -1,0 +1,30 @@
+[package]
+name = "kmq-broker"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fs4 = "0.13"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false }
+rustls-pemfile = "2.2.0"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+uuid = { version = "1", features = ["v4"] }
+kmq-coordinator = { path = "../kmq-coordinator" }
+kmq-metadata = { path = "../kmq-metadata" }
+kmq-protocol = { path = "../kmq-protocol" }
+kmq-raft = { path = "../kmq-raft" }
+kmq-storage = { path = "../kmq-storage" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
+kmq-client = { path = "../kmq-client" }
+
+[[bin]]
+name = "kmq-broker"
+path = "src/main.rs"

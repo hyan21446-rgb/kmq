@@ -187,6 +187,88 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmq-admin"
+version = "0.1.0"
+dependencies = [
+ "kmq-broker",
+ "kmq-client",
+ "kmq-protocol",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "kmq-broker"
+version = "0.1.0"
+dependencies = [
+ "fs4",
+ "hmac",
+ "kmq-client",
+ "kmq-coordinator",
+ "kmq-metadata",
+ "kmq-protocol",
+ "kmq-raft",
+ "kmq-storage",
+ "pbkdf2",
+ "rustls-pemfile",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
+name = "kmq-client"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "kmq-protocol",
+ "pbkdf2",
+ "rustls-pemfile",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
+name = "kmq-coordinator"
+version = "0.1.0"
+
+[[package]]
+name = "kmq-metadata"
+version = "0.1.0"
+dependencies = [
+ "kmq-protocol",
+ "uuid",
+]
+
+[[package]]
+name = "kmq-protocol"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "uuid",
+]
+
+[[package]]
+name = "kmq-raft"
+version = "0.1.0"
+dependencies = [
+ "kmq-protocol",
+]
+
+[[package]]
+name = "kmq-storage"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "kmq-protocol",
+ "memmap2",
+ "tokio",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -632,88 +714,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "xkafka-admin"
-version = "0.1.0"
-dependencies = [
- "tokio",
- "uuid",
- "xkafka-broker",
- "xkafka-client",
- "xkafka-protocol",
-]
-
-[[package]]
-name = "xkafka-broker"
-version = "0.1.0"
-dependencies = [
- "fs4",
- "hmac",
- "pbkdf2",
- "rustls-pemfile",
- "sha2",
- "tokio",
- "tokio-rustls",
- "uuid",
- "xkafka-client",
- "xkafka-coordinator",
- "xkafka-metadata",
- "xkafka-protocol",
- "xkafka-raft",
- "xkafka-storage",
-]
-
-[[package]]
-name = "xkafka-client"
-version = "0.1.0"
-dependencies = [
- "hmac",
- "pbkdf2",
- "rustls-pemfile",
- "sha2",
- "tokio",
- "tokio-rustls",
- "uuid",
- "xkafka-protocol",
-]
-
-[[package]]
-name = "xkafka-coordinator"
-version = "0.1.0"
-
-[[package]]
-name = "xkafka-metadata"
-version = "0.1.0"
-dependencies = [
- "uuid",
- "xkafka-protocol",
-]
-
-[[package]]
-name = "xkafka-protocol"
-version = "0.1.0"
-dependencies = [
- "crc32c",
- "uuid",
-]
-
-[[package]]
-name = "xkafka-raft"
-version = "0.1.0"
-dependencies = [
- "xkafka-protocol",
-]
-
-[[package]]
-name = "xkafka-storage"
-version = "0.1.0"
-dependencies = [
- "crc32c",
- "memmap2",
- "tokio",
- "xkafka-protocol",
-]
 
 [[package]]
 name = "zeroize"

@@ -34,7 +34,7 @@ and network with no bound.
 
 Per-user / per-client-id overrides (needs dynamic config plumbing);
 request-rate quotas; `throttle_time_ms` signaling (the delay is
-observable by the client as latency; xkafka responses already carry a
+observable by the client as latency; kmq responses already carry a
 zero throttle_ms field that stays zero).
 
 ## Tests

@@ -11,11 +11,11 @@
         <relativePath/>
     </parent>
 
-    <groupId>io.xkafka</groupId>
-    <artifactId>xkafka-console</artifactId>
+    <groupId>io.kmq</groupId>
+    <artifactId>kmq-console</artifactId>
     <version>0.1.0</version>
-    <name>xkafka-console</name>
-    <description>Operator console for xkafka: cluster view, topic/group management, audit</description>
+    <name>kmq-console</name>
+    <description>Operator console for kmq: cluster view, topic/group management, audit</description>
 
     <properties>
         <java.version>21</java.version>
@@ -26,7 +26,7 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
-        <!-- The official client, speaking the wire protocol xkafka
+        <!-- The official client, speaking the wire protocol kmq
              implements; interop tests proved compatibility end to end. -->
         <dependency>
             <groupId>org.apache.kafka</groupId>

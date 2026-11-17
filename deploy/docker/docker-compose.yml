@@ -12,39 +12,39 @@
 # readiness drift.
 services:
   broker1:
-    image: xkafka:latest
-    container_name: xkafka-1
+    image: kmq:latest
+    container_name: kmq-1
     restart: always
     environment:
-      XKAFKA_ARGS: >-
+      KMQ_ARGS: >-
         --port 9092 --cluster-id compose-quorum
         --voter 1@broker1:9092 --voter 2@broker2:9092 --voter 3@broker3:9092
         --metrics-port 9091
     ports: ["9092:9092", "9091:9091"]
-    volumes: [xkafka-1:/var/lib/xkafka]
+    volumes: [kmq-1:/var/lib/kmq]
   broker2:
-    image: xkafka:latest
-    container_name: xkafka-2
+    image: kmq:latest
+    container_name: kmq-2
     restart: always
     environment:
-      XKAFKA_ARGS: >-
+      KMQ_ARGS: >-
         --port 9092 --cluster-id compose-quorum
         --voter 1@broker1:9092 --voter 2@broker2:9092 --voter 3@broker3:9092
         --metrics-port 9091
     ports: ["9093:9092", "9094:9091"]
-    volumes: [xkafka-2:/var/lib/xkafka]
+    volumes: [kmq-2:/var/lib/kmq]
   broker3:
-    image: xkafka:latest
-    container_name: xkafka-3
+    image: kmq:latest
+    container_name: kmq-3
     restart: always
     environment:
-      XKAFKA_ARGS: >-
+      KMQ_ARGS: >-
         --port 9092 --cluster-id compose-quorum
         --voter 1@broker1:9092 --voter 2@broker2:9092 --voter 3@broker3:9092
         --metrics-port 9091
     ports: ["9095:9092", "9096:9091"]
-    volumes: [xkafka-3:/var/lib/xkafka]
+    volumes: [kmq-3:/var/lib/kmq]
 volumes:
-  xkafka-1:
-  xkafka-2:
-  xkafka-3:
+  kmq-1:
+  kmq-2:
+  kmq-3:

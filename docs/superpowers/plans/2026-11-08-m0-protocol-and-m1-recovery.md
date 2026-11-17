@@ -5,7 +5,7 @@
 **Goal:** 修通官方 Java 客户端互操作，建立可重复协议证据，再推进单节点崩溃恢复。
 **Architecture:** 保留七个 crate，先修正 flexible records 编解码；测试依赖与 golden fixtures 固定版本；可靠性变更使用独立故障回归测试。
 **Tech Stack:** Rust 2021 / Cargo / Tokio / Java kafka-clients 3.9.1 / Python 3 测试依赖准备工具。
-**Spec:** docs/xkafka-functional-scope.md、docs/xkafka-architecture.md。
+**Spec:** docs/kmq-functional-scope.md、docs/kmq-architecture.md。
 
 ## Global Constraints
 
@@ -32,7 +32,7 @@ Files: protocol/src/messages/data.rs；protocol/tests/kafka_golden.rs 和 fixtur
 ## Task 2：可复现测试与能力基线
 
 Files: scripts/prepare-interop.py；broker/tests/interop.rs；docs/testing.md；docs/protocol-capabilities.md。
-- [x] JAR 下载到工作区 target/interop 或 XKAFKA_INTEROP_DIR，固定版本及 SHA-256，原子落盘。
+- [x] JAR 下载到工作区 target/interop 或 KMQ_INTEROP_DIR，固定版本及 SHA-256，原子落盘。
 - [x] Java 夹具生成器随源码保存，生成结果可复核；无 JDK 的 Rust 夹具测试仍可运行。
 - [x] 测试失败提供准备命令，不自动跳过；清理消息 payload 调试输出。
 - [x] 记录实际 API 版本与验证级别；完整 cargo test --offline --workspace。
@@ -47,7 +47,7 @@ Files: broker/src/node.rs；broker/Cargo.toml；broker/tests/recovery.rs。
 
 ## Execution ledger
 
-- 初始复现：cargo test --offline -p xkafka-broker --test interop 失败，Produce v9 decode truncated。
+- 初始复现：cargo test --offline -p kmq-broker --test interop 失败，Produce v9 decode truncated。
 - 根因证据：官方 3.9.1 ProduceRequestData 在 v9+、FetchResponseData 在 v12+ 对 records 使用 unsigned varint(length+1)；当前 Rust 使用 int32 长度。
 
 - Task 1 complete: 两个 Java golden 测试 RED→GREEN；Java smoke 原 Produce truncated RED→GREEN。

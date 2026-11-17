@@ -16,7 +16,7 @@ ARTIFACTS = (
 
 
 def prepare():
-    directory = Path(os.environ.get("XKAFKA_INTEROP_DIR", ROOT / "target" / "interop"))
+    directory = Path(os.environ.get("KMQ_INTEROP_DIR", ROOT / "target" / "interop"))
     directory.mkdir(parents=True, exist_ok=True)
     for artifact, expected in ARTIFACTS:
         destination = directory / artifact.rsplit("/", 1)[1]

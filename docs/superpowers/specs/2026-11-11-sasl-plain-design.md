@@ -43,7 +43,7 @@ SASL_PLAINTEXT listener).
 - Known boundary (documented): a forged `replica_id >= 0` bypasses SASL —
   identical to Kafka's PLAINTEXT inter-broker listener posture.
 
-Wiring: `xkafka-broker` bin parses `XKAFKA_SASL_PLAIN_USERS="u:p,u2:p2"`.
+Wiring: `kmq-broker` bin parses `KMQ_SASL_PLAIN_USERS="u:p,u2:p2"`.
 
 ## Client
 

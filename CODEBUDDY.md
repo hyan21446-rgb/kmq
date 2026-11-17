@@ -3,7 +3,7 @@ This file provides guidance to CodeBuddy when working with code in this reposito
 
 ## What this is
 
-xkafka — a Kafka-style distributed broker prototype in Rust (workspace of 7 crates): Kafka wire protocol subset, magic-v2 record batches, local segment logs, private metadata Raft, classic consumer groups, basic transactions, three-node replication with ISR. Not Kafka-complete; capability boundaries are tracked in `docs/xkafka-current-state.md` and `docs/xkafka-functional-scope.md`.
+kmq — a Kafka-style distributed broker prototype in Rust (workspace of 7 crates): Kafka wire protocol subset, magic-v2 record batches, local segment logs, private metadata Raft, classic consumer groups, basic transactions, three-node replication with ISR. Not Kafka-complete; capability boundaries are tracked in `docs/kmq-current-state.md` and `docs/kmq-functional-scope.md`.
 
 ## Commands
 
@@ -12,17 +12,17 @@ All offline (`--offline`); deps are vendored in `Cargo.lock`, no network needed.
 ```bash
 cargo build --offline --workspace                      # build everything
 cargo test --offline --workspace                       # full suite (~106 tests, expect 0 failures)
-cargo test --offline -p xkafka-broker --test core <name-substring>   # single integration test
-cargo test --offline -p xkafka-broker --lib <name-substring>         # single unit test
-cargo test --offline -p xkafka-storage --lib
-cargo test --offline -p xkafka-protocol
-cargo run --offline --release -p xkafka-broker --example tps_probe -- 1 quorum -1
-cargo run --offline --release -p xkafka-broker --example partition_scale -- 128 8 -1
+cargo test --offline -p kmq-broker --test core <name-substring>   # single integration test
+cargo test --offline -p kmq-broker --lib <name-substring>         # single unit test
+cargo test --offline -p kmq-storage --lib
+cargo test --offline -p kmq-protocol
+cargo run --offline --release -p kmq-broker --example tps_probe -- 1 quorum -1
+cargo run --offline --release -p kmq-broker --example partition_scale -- 128 8 -1
 ```
 
 - `tps_probe <partitions> quorum <acks>`: single-partition throughput baseline (reference: ~85万 records/s durable RF=3 acks=all on dev hardware).
 - `partition_scale <partitions> <consumers> <acks>`: wide-topic + consumer-group benchmark (see `docs/performance.md`). Run outputs are grep-able lines: `produce RF=…`, `rebalance members=…`, `consume members=…`.
-- Java interop fixtures: `crates/xkafka-broker/tests/java/` (prepared via `scripts/prepare-interop.py`); they byte-verify against real Kafka clients.
+- Java interop fixtures: `crates/kmq-broker/tests/java/` (prepared via `scripts/prepare-interop.py`); they byte-verify against real Kafka clients.
 - Doctests must stay passing (`cargo test --offline --doc`).
 
 ## Architecture
@@ -30,16 +30,16 @@ cargo run --offline --release -p xkafka-broker --example partition_scale -- 128 
 ### Crate layering (strict, no upward deps)
 
 ```
-xkafka-protocol   wire format: request/response codecs, record batch (magic v2), API key constants
-xkafka-storage    local log engine: segments, fsync'd appends, HW tracking, txn index, retention
-xkafka-raft       private metadata Raft (tick-driven, no tokio), term/commit/replicate
-xkafka-metadata   metadata image + records (CreateTopic/UpdatePartition/...), applied to an in-memory image
-xkafka-coordinator  group coordinator + txn coordinator state machines (pure, no tokio)
-xkafka-client     Client (produce/fetch with leader routing) + Consumer (join/sync/heartbeat/commit via group_call)
-xkafka-broker     ties everything: node loop, data plane, replication, tests & examples
+kmq-protocol   wire format: request/response codecs, record batch (magic v2), API key constants
+kmq-storage    local log engine: segments, fsync'd appends, HW tracking, txn index, retention
+kmq-raft       private metadata Raft (tick-driven, no tokio), term/commit/replicate
+kmq-metadata   metadata image + records (CreateTopic/UpdatePartition/...), applied to an in-memory image
+kmq-coordinator  group coordinator + txn coordinator state machines (pure, no tokio)
+kmq-client     Client (produce/fetch with leader routing) + Consumer (join/sync/heartbeat/commit via group_call)
+kmq-broker     ties everything: node loop, data plane, replication, tests & examples
 ```
 
-`xkafka-protocol` / `xkafka-raft` / `xkafka-coordinator` / `xkafka-metadata` are tokio-free; async lives in client + broker.
+`kmq-protocol` / `kmq-raft` / `kmq-coordinator` / `kmq-metadata` are tokio-free; async lives in client + broker.
 
 ### How a produce works
 
@@ -52,7 +52,7 @@ All metadata (topics, partitions, ISR, leaders) flows through the metadata Raft 
 ### ISR maintenance (two shrink paths)
 
 1. Heartbeat path: a voter silent for `isr_timeout_ticks` is dropped by the controller.
-2. Progress path: partition leaders record per-replica "last advanced or reached LEO" (`Log::note_follower(replica, end, now_ms)` in xkafka-storage); beyond `replica_lag_timeout_ms` without progress, the leader reports `lagging` via private API 103 (`IsrReport`, interval-limited 1/s per partition); the controller applies shrink/rejoin in one `UpdatePartition`, never emptying the ISR. The criterion is *progress*, not strict catch-up (a replica slower than the writer stays in). Rejoin: leader reports `caught_up` when a non-ISR replica fetches to the leader's LEO.
+2. Progress path: partition leaders record per-replica "last advanced or reached LEO" (`Log::note_follower(replica, end, now_ms)` in kmq-storage); beyond `replica_lag_timeout_ms` without progress, the leader reports `lagging` via private API 103 (`IsrReport`, interval-limited 1/s per partition); the controller applies shrink/rejoin in one `UpdatePartition`, never emptying the ISR. The criterion is *progress*, not strict catch-up (a replica slower than the writer stays in). Rejoin: leader reports `caught_up` when a non-ISR replica fetches to the leader's LEO.
 
 Follower replication: `replication_loop` (broker/src/lib.rs) each tick builds a plan (`Node::replica_plan`), rotates the spawn window by `MAX_INFLIGHT_DRAINS` (fairness across partitions — a fixed window starves the tail of wide topics), and drains via pooled connections (`ReplicaConnections`, per `(topic, partition)`; dropped on leader change).
 
@@ -70,8 +70,8 @@ Client-side coordinator routing: every group call goes through `Client::group_ca
 
 ## Documentation map
 
-- `docs/xkafka-current-state.md` — source of truth for what works / what's missing; **read before planning any work**, update after shipping.
-- `docs/xkafka-architecture.md` — component deep-dives.
+- `docs/kmq-current-state.md` — source of truth for what works / what's missing; **read before planning any work**, update after shipping.
+- `docs/kmq-architecture.md` — component deep-dives.
 - `docs/performance.md` — benchmark methodology + measured baselines; new benchmarks go here with numbers and failure analysis.
 - `docs/testing.md` — per-area test coverage and explicit gaps; update counts when adding tests.
 - `docs/protocol-capabilities.md` — implemented Kafka API surface and deviations.
@@ -83,4 +83,4 @@ Client-side coordinator routing: every group call goes through `Client::group_ca
 - Every bug fixed by a benchmark gets: a regression test at the layer where the logic lives + an integration test if it needs a real cluster, plus a `docs/performance.md` note on the mechanism.
 - Comments explain *why* a criterion was chosen (e.g., progress vs. strict catch-up) — keep that when touching related code.
 - Storage `Log` methods take `now_ms` from the caller (broker's `now_ms()`); monotonic milliseconds, no wall-clock reads inside storage.
-- Run `cargo test --offline --workspace` after any cross-crate change; benchmark examples must stay warning-free (`cargo build --offline --release -p xkafka-broker --examples`).
+- Run `cargo test --offline --workspace` after any cross-crate change; benchmark examples must stay warning-free (`cargo build --offline --release -p kmq-broker --examples`).

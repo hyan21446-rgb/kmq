@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/xkafka-protocol",
-    "crates/xkafka-storage",
-    "crates/xkafka-metadata",
-    "crates/xkafka-raft",
-    "crates/xkafka-coordinator",
-    "crates/xkafka-client",
-    "crates/xkafka-broker",
-    "crates/xkafka-admin",
+    "crates/kmq-protocol",
+    "crates/kmq-storage",
+    "crates/kmq-metadata",
+    "crates/kmq-raft",
+    "crates/kmq-coordinator",
+    "crates/kmq-client",
+    "crates/kmq-broker",
+    "crates/kmq-admin",
 ]
 
 [workspace.package]

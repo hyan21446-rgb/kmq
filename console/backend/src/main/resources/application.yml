@@ -5,9 +5,9 @@ spring:
   jackson:
     default-property-inclusion: non_null
 
-xkafka:
+kmq:
   # The console speaks the Kafka wire protocol through the official
-  # client; xkafka's interop tests guarantee compatibility.
-  bootstrap: ${XKAFKA_BOOTSTRAP:127.0.0.1:9092}
+  # client; kmq's interop tests guarantee compatibility.
+  bootstrap: ${KMQ_BOOTSTRAP:127.0.0.1:9092}
 
-xkafka-no-telemetry: true
+kmq-no-telemetry: true

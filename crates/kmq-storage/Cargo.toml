@@ -1,0 +1,12 @@
+[package]
+name = "kmq-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crc32c = "0.6"
+memmap2 = "0.9"
+tokio = { version = "1", features = ["sync"] }
+kmq-protocol = { path = "../kmq-protocol" }

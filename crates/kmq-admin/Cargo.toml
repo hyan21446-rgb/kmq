@@ -1,0 +1,19 @@
+[package]
+name = "kmq-admin"
+version = "0.1.0"
+edition = "2021"
+
+# The admin CLI links the client for protocol calls and the broker only
+# in dev/tests to boot a real one in-process for smoke tests.
+[dependencies]
+kmq-client = { path = "../kmq-client" }
+kmq-protocol = { path = "../kmq-protocol" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+
+[dev-dependencies]
+uuid = "1"
+kmq-broker = { path = "../kmq-broker" }
+
+[[bin]]
+name = "kmq-admin"
+path = "src/main.rs"

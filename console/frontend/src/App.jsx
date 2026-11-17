@@ -263,7 +263,7 @@ function App() {
           {page === 'groups' && <Groups />}
           {page === 'audit' && <Audit />}
         </Content>
-        <Footer style={{ textAlign: 'center' }}>xkafka console &copy;2026</Footer>
+        <Footer style={{ textAlign: 'center' }}>kmq console &copy;2026</Footer>
       </Layout>
     </Layout>
   )

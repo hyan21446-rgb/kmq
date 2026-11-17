@@ -42,7 +42,7 @@
 
 结论：**无回归**。新代码的被动开销可忽略——密度校验放宽只移除断言（不进读写热路径的字节处理），tick 扩展按 image 的 config 过滤短路，`check_sequences` 回退仅在内存表未命中（新 producer 或重启后首批）时发生。compaction/retention.bytes **激活时**的行为未在吞吐维度测量（compaction 的全量重扫 sealed 前缀对大日志是已知待优化项，见 current-state 文档）；事务超时 abort 的 tick 扫描量级为 O(open txns)，基准中为 0。
 
-Mapped 模式补测（`XKAFKA_MAPPED=1 tps_probe`，历史锚点来自 2026-11-10 的批量对照）：
+Mapped 模式补测（`KMQ_MAPPED=1 tps_probe`，历史锚点来自 2026-11-10 的批量对照）：
 
 | 场景 | 历史基线 | 本次（多轮） | 判定 |
 | --- | ---: | ---: | --- |
@@ -55,7 +55,7 @@ Mapped 补测动机：本轮放宽的 `Segment::recover` 密度断言同时覆�
 
 ## 2026-11-10（晚）：端到端吞吐与资源基线（`baseline` 示例）
 
-`cargo run --offline --release -p xkafka-broker --example baseline -- [durable|mapped]`。单 broker（三者进程内：broker + 客户端），100B/1KiB/10KiB × 1/16 分区，8 个生产者各发 500 条/批、acks=1、持续 2 秒；同时挂 2 个**提交消费组**（每组单成员，避免 rebalance 风暴）实时追赶；写停后每分区一个连接从 0 全量重读（积压）。每场景记录 produce 速率与请求延迟分位、实时组速率、积压速率、CPU/RSS 增量（`ps -o cputime=,rss=`，含客户端本进程）与物理同步次数（`global_sync_count()`，FULLFSYNC + msync）。两个模式跑同一矩阵，最后关停重开测恢复时间。
+`cargo run --offline --release -p kmq-broker --example baseline -- [durable|mapped]`。单 broker（三者进程内：broker + 客户端），100B/1KiB/10KiB × 1/16 分区，8 个生产者各发 500 条/批、acks=1、持续 2 秒；同时挂 2 个**提交消费组**（每组单成员，避免 rebalance 风暴）实时追赶；写停后每分区一个连接从 0 全量重读（积压）。每场景记录 produce 速率与请求延迟分位、实时组速率、积压速率、CPU/RSS 增量（`ps -o cputime=,rss=`，含客户端本进程）与物理同步次数（`global_sync_count()`，FULLFSYNC + msync）。两个模式跑同一矩阵，最后关停重开测恢复时间。
 
 `Durable`（每条确认前 FULLFSYNC）：
 
@@ -159,7 +159,7 @@ acks=all 只比 acks=1 多 ~70–90µs（一轮复制往返），确认强度 = 
 
 ### 128 分区 + 多成员消费组（2026-11-10）
 
-基准命令：`cargo run --release -p xkafka-broker --example partition_scale -- 128 8 -1`（3 节点 quorum、durable RF=3 acks=all、128 分区、32 writers×4000-record batch×5s、8 成员消费组逐个加入后全量排水；计量前有每分区一条的 warm-up，隔离元数据传播与首次建 log 的开销）。
+基准命令：`cargo run --release -p kmq-broker --example partition_scale -- 128 8 -1`（3 节点 quorum、durable RF=3 acks=all、128 分区、32 writers×4000-record batch×5s、8 成员消费组逐个加入后全量排水；计量前有每分区一条的 warm-up，隔离元数据传播与首次建 log 的开销）。
 
 | 维度 | 结果 |
 | --- | --- |
@@ -198,7 +198,7 @@ acks=all 只比 acks=1 多 ~70–90µs（一轮复制往返），确认强度 = 
 
 ### IO_SLOTS 扫档验证（2026-11-10）
 
-数据面的并发 blocking 任务上限（fsync、读、复制 drain 共享一个信号量）从常量提为 `BrokerConfig::io_slots`（默认 16，`DEFAULT_IO_SLOTS`）。用 128 分区基准（durable RF=3 acks=all，32 writers×4000，`XKAFKA_IO_SLOTS` 注入）扫了三档：
+数据面的并发 blocking 任务上限（fsync、读、复制 drain 共享一个信号量）从常量提为 `BrokerConfig::io_slots`（默认 16，`DEFAULT_IO_SLOTS`）。用 128 分区基准（durable RF=3 acks=all，32 writers×4000，`KMQ_IO_SLOTS` 注入）扫了三档：
 
 | io_slots | produce 吞吐（128 分区） |
 | ---: | ---: |
@@ -270,7 +270,7 @@ acks=all 只比 acks=1 多 ~70–90µs（一轮复制往返），确认强度 = 
 
 ## 2026-11-09：min.insync.replicas 与动态 ISR 后的性能快照
 
-B 方向三层（minISR 校验、心跳收缩/leader 提升、追平回加）落地后的本轮测量。既有 `fetch_latency` 基准复跑确认无回归，并新增 `produce_latency` 示例（`cargo run --offline --release -p xkafka-broker --example produce_latency`）覆盖复制场景：单 broker RF=1 acks=1、三节点 RF=3 acks=1、三节点 RF=3 acks=all（默认 minISR=1），100B value，先 20 条预热再顺序测 200 条延迟，随后 4 连接各顺序写 200 条测吞吐。
+B 方向三层（minISR 校验、心跳收缩/leader 提升、追平回加）落地后的本轮测量。既有 `fetch_latency` 基准复跑确认无回归，并新增 `produce_latency` 示例（`cargo run --offline --release -p kmq-broker --example produce_latency`）覆盖复制场景：单 broker RF=1 acks=1、三节点 RF=3 acks=1、三节点 RF=3 acks=all（默认 minISR=1），100B value，先 20 条预热再顺序测 200 条延迟，随后 4 连接各顺序写 200 条测吞吐。
 
 Fetch 延迟（Produce 发起到等待中的 Fetch 返回，3 轮 × 100 样本，7B value），单位 ms：
 
@@ -296,7 +296,7 @@ acks=1 的复制是异步的，RF=3 相对 RF=1 没有稳定的中位数差异�
 
 ### 百万 TPS 探针（2026-11-09）
 
-`cargo run --offline --release -p xkafka-broker --example tps_probe -- <partitions>`：N 个连接各循环发送固定大小批次（每请求一个 RecordBatch），持续 5 秒，统计 records/s。单 broker、acks=1、刷盘语义不变，100B value。
+`cargo run --offline --release -p kmq-broker --example tps_probe -- <partitions>`：N 个连接各循环发送固定大小批次（每请求一个 RecordBatch），持续 5 秒，统计 records/s。单 broker、acks=1、刷盘语义不变，100B value。
 
 | 写连接 × 批大小 | 分区 | records/s |
 | --- | --- | ---: |
@@ -343,7 +343,7 @@ python3 scripts/compare-fetch-latency.py --samples 100 --rounds 3
 单独运行当前版本：
 
 ```sh
-cargo run --offline --release -p xkafka-broker --example fetch_latency -- 300
+cargo run --offline --release -p kmq-broker --example fetch_latency -- 300
 ```
 
 环境：Apple M5，macOS 26.6.2 arm64，Rust 1.99.1。单 broker、单分区、单副本、acks=1、成功确认前刷盘，7 字节 value。每轮预热 20 条、测量 100 条。先发送 Fetch，再等 5ms 发起 Produce，记录从发起 Produce 到收到 Fetch 响应的时间；它包含网络、排队、写入和同步等开销，不能单独归因于磁盘。

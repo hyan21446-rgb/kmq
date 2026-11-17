@@ -1,0 +1,34 @@
+# kmq systemd unit (template): one instance per broker id.
+#
+#   cp kmq@.service /etc/systemd/system/
+#   systemctl enable --now kmq@1 kmq@2 kmq@3
+#
+# Flags live in /etc/kmq/broker-%i.env (EnvironmentFile), so a
+# configuration change never edits the unit: KMQ_ARGS is word-split
+# by the binary and prepended to argv. Data lives in StateDirectory.
+[Unit]
+Description=kmq broker %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kmq
+Group=kmq
+StateDirectory=kmq/%i
+EnvironmentFile=/etc/kmq/broker-%i.env
+# The launcher sources /opt/kmq/config/broker.env unless the
+# EnvironmentFile already set KMQ_ARGS (it wins — this is the
+# per-instance override channel).
+ExecStart=/opt/kmq/bin/start.sh --id %i --dir /var/lib/kmq/%i --metrics-port %i9
+Restart=on-failure
+RestartSec=2
+# A broker holds one file per segment plus one connection per peer;
+# the kernel default (256 on some distros) starves wide topics.
+LimitNOFILE=65536
+# Durable writes are the product; never let the OOM killer trade them
+# away silently — fail loudly and let systemd restart.
+OOMPolicy=stop
+
+[Install]
+WantedBy=multi-user.target

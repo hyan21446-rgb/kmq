@@ -38,7 +38,7 @@ POLLING = '''async fn write_fetch(
 
 def build(root, target):
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-    subprocess.run(['cargo', 'build', '--offline', '--release', '-p', 'xkafka-broker',
+    subprocess.run(['cargo', 'build', '--offline', '--release', '-p', 'kmq-broker',
                     '--example', 'fetch_latency'], cwd=root, env=env, check=True)
     return target / 'release' / 'examples' / 'fetch_latency'
 
@@ -50,12 +50,12 @@ def main():
     args = parser.parse_args()
     if args.samples < 1 or args.rounds < 1:
         parser.error('samples and rounds must be positive')
-    with tempfile.TemporaryDirectory(prefix='xkafka-polling-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='kmq-polling-') as temporary:
         baseline = Path(temporary)
         shutil.copytree(ROOT / 'crates', baseline / 'crates')
         for name in ['Cargo.toml', 'Cargo.lock']:
             shutil.copy2(ROOT / name, baseline / name)
-        source = baseline / 'crates/xkafka-broker/src/lib.rs'
+        source = baseline / 'crates/kmq-broker/src/lib.rs'
         code = source.read_text()
         start = code.index('async fn write_fetch(')
         end = code.index('\nfn dispatch(', start)
